@@ -59,6 +59,7 @@ Measured directly against real PostgreSQL (`uv run fintech-engine benchmark` and
 ```bash
 git clone https://github.com/abhishekk77-dot/Fintech-ledger.git
 cd Fintech-ledger
+docker compose run --rm --build api uv run alembic upgrade head
 docker compose up --build
 ```
 - **API & Swagger Docs**: `http://localhost:8000/docs`
@@ -85,6 +86,15 @@ uv run streamlit run app/dashboard.py
 ```
 
 > Pre-trained, SHA-256 verified zero-pickle models live in `data/models/`. To retrain from scratch (or on Kaggle's `creditcard.csv`), run `uv run fintech-engine train [--kaggle-csv path/to/creditcard.csv]`.
+
+## Deploying an upgrade
+
+Run the new release's Alembic migrations against the target PostgreSQL database before starting the new API and worker. Continue the rollout after the migration succeeds.
+
+- **Docker Compose** — Run `docker compose run --rm --build api uv run alembic upgrade head`, then `docker compose up -d --build`. The migration uses the database configured for the `api` service.
+- **Other deployments** — Set `FINTECH_DATABASE_URL` to the deployment database and run `uv run alembic upgrade head` as a one-off release step.
+
+Migration `0004_webhook_delivery` adds per-endpoint delivery tracking. Existing outbox events already marked published remain excluded from automatic retries.
 
 ---
 
