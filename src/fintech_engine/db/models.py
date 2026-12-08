@@ -332,6 +332,7 @@ class OutboxEvent(Base):
     dead_lettered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     signature_hmac: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    delivery_signatures_json: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 

@@ -7,7 +7,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import select, text
 
@@ -107,7 +107,7 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
     rules = RulesEngine(cfg.rules)
     scorer = RiskScorer(cfg.fraud)
     auth = RBACAuthorizer(cfg.auth, session_factory=session_factory)
-    outbox_worker = OutboxRelayWorker(webhook_secret=cfg.auth.webhook_secret)
+    outbox_worker = OutboxRelayWorker()
     control_plane = TenantControlPlane()
 
     with session_scope(session_factory, tenant_id="default") as s:
@@ -378,13 +378,17 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
     @app.post("/v1/saas/outbox/{event_id}/replay-dlq")
     def replay_dlq_endpoint(
         event_id: int,
+        response: Response,
         principal: CallerPrincipal = Depends(auth.dependency("ledger:audit")),
     ) -> dict[str, Any]:
         try:
             with session_scope(session_factory, tenant_id=principal.rls_tenant_id) as s:
-                return outbox_worker.replay_dead_letter(s, event_id=event_id)
+                result = outbox_worker.replay_dead_letter(s, event_id=event_id, tenant_id=principal.rls_tenant_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not result["published"]:
+            response.status_code = 502
+        return result
 
     @app.get("/v1/saas/usage")
     def get_usage_endpoint(
@@ -1207,11 +1211,11 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
 
     @app.post("/v1/outbox/relay")
     def relay_outbox_endpoint(
-        batch_size: int = 50,
+        batch_size: int = Query(default=50, ge=1, le=100),
         principal: CallerPrincipal = Depends(auth.dependency("ledger:audit")),
     ) -> dict[str, Any]:
         with session_scope(session_factory, tenant_id=principal.rls_tenant_id) as s:
-            delivered = outbox_worker.relay_batch(s, batch_size=batch_size)
+            delivered = outbox_worker.relay_batch(s, batch_size=batch_size, tenant_id=principal.rls_tenant_id)
             return {"relayed_count": len(delivered), "events": delivered}
 
     @app.get("/v1/drift")

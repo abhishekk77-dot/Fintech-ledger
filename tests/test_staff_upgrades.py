@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 from datetime import UTC, datetime, timedelta
 
+import httpx
 from fastapi.testclient import TestClient
 
 from fintech_engine.api.app import create_app
@@ -203,9 +204,19 @@ def test_4leg_multicurrency_fx_bitemporal_and_hash_chain(pg_config, pg_engine_an
     assert rec["corrupted_entry_hashes"] == []
 
 
-def test_outbox_skip_locked_relay_and_hmac_signatures(pg_config, pg_engine_and_factory) -> None:
+def test_outbox_skip_locked_relay_and_hmac_signatures(pg_config, pg_engine_and_factory, monkeypatch) -> None:
     app = create_app(pg_config)
     client = TestClient(app)
+    requests = []
+
+    def deliver(_transport, request):
+        requests.append(request)
+        return httpx.Response(204)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", deliver)
+    webhook = client.post("/v1/saas/webhooks", json={"url": "https://93.184.216.34/hooks"})
+    assert webhook.status_code == 201
+    secret = webhook.json()["hmac_secret"]
 
     acct = client.post("/v1/accounts", json={"owner_id": "outbox_u", "currency": "USD"}).json()["available_account"]["id"]
     for i in range(6):
@@ -216,7 +227,7 @@ def test_outbox_skip_locked_relay_and_hmac_signatures(pg_config, pg_engine_and_f
         )
 
     # Concurrent parallel OutboxRelayWorkers using FOR UPDATE SKIP LOCKED -> zero duplicate deliveries!
-    worker = OutboxRelayWorker(webhook_secret=pg_config.auth.webhook_secret)
+    worker = OutboxRelayWorker()
 
     def run_relay(_: int) -> list[dict]:
         with session_scope(app.state.session_factory) as s:
@@ -229,8 +240,9 @@ def test_outbox_skip_locked_relay_and_hmac_signatures(pg_config, pg_engine_and_f
     ids = [ev["id"] for ev in delivered]
     assert len(ids) == 6
     assert len(set(ids)) == 6  # Zero duplicates!
+    assert sorted(int(request.headers["X-Webhook-Event-Id"]) for request in requests) == sorted(ids)
     for ev in delivered:
-        assert verify_webhook_signature(ev["payload"], ev["signature_hmac"], pg_config.auth.webhook_secret)
+        assert verify_webhook_signature(ev["payload"], ev["signature_hmac"], secret)
 
     # Subsequent relay via API finds 0 unpublished events
     r_empty = client.post("/v1/outbox/relay")

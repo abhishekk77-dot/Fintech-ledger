@@ -150,6 +150,7 @@ Risk ops can then partially capture (`POST /v1/holds/{hold_id}/capture`) or rele
 | | `GET / PUT /v1/saas/risk-policy` | Self-serve Shadow Mode, `(t_low, t_high)`, fees, daily limits, blocklists |
 | | `POST /v1/saas/risk-policy/simulate` | **Counterfactual "What-If" simulator**: replay historical traffic to quantify fraud savings vs friction |
 | | `POST / GET /v1/saas/webhooks` | Register HTTPS-only SSRF-guarded webhook with per-tenant `whsec_*` HMAC |
+| | `POST /v1/saas/outbox/{event_id}/replay-dlq` | Retry a dead-lettered event. Returns HTTP 502 if delivery fails again. |
 | | `GET /v1/saas/usage` & `/v1/saas/audit-logs` | Billing usage metering & immutable SIEM audit trail |
 | **Core Ledger & Mandates** | `POST /v1/accounts`, `GET /v1/accounts/{id}` | Create available+held accounts; query live or bitemporal `?as_of=` balance |
 | | `POST /v1/deposits` | Fund an account from `SYSTEM:FUNDING` (`treasury:funding` scope) |
@@ -167,6 +168,8 @@ Risk ops can then partially capture (`POST /v1/holds/{hold_id}/capture`) or rele
 ---
 
 For delegated spending, create a mandate with the tenant payment key, then issue a credential for it. Give the agent the resulting secret and mandate ID. The agent sends the secret in `X-API-Key` and includes its assigned `mandate_id` on every transfer. Revoking the mandate stops new transfers from its credentials.
+
+Webhooks receive a JSON POST with `X-Webhook-Signature`, the hex HMAC-SHA256 of the raw request body using the endpoint's `whsec_*` secret. They also receive `X-Webhook-Event-Type` and `X-Webhook-Event-Id`. Respond with 2xx to acknowledge delivery and use the event ID to deduplicate retries. Events without a matching active subscription stay pending. The worker sends an event to each matching endpoint and marks it published after all have acknowledged it.
 
 ## Security & Production Hardening
 

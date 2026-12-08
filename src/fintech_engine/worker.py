@@ -25,7 +25,7 @@ def run_worker_cycle(config: EngineConfig | None = None, checkpoint: bool = True
     engine = create_db_engine(cfg.database)
     factory = create_session_factory(engine)
     ledger = LedgerService(cfg.ledger)
-    outbox = OutboxRelayWorker(webhook_secret=cfg.auth.webhook_secret)
+    outbox = OutboxRelayWorker()
 
     # Discover all active tenant namespaces (default + each tenant's sandbox & live namespaces)
     namespaces = ["default"]
@@ -41,7 +41,9 @@ def run_worker_cycle(config: EngineConfig | None = None, checkpoint: bool = True
 
     for ns in namespaces:
         with session_scope(factory, tenant_id=ns) as s:
-            relayed = outbox.relay_batch(s, batch_size=100)
+            relayed = outbox.relay_batch(s, batch_size=100, tenant_id=ns)
+
+        with session_scope(factory, tenant_id=ns) as s:
             expired = ledger.expire_stale_holds(s, limit=100)
             rec = run_reconciliation(s)
             cp = create_merkle_checkpoint(s, tenant_id=ns) if (checkpoint and rec.total_ledger_lines > 0) else None

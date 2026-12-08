@@ -79,7 +79,13 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 
 def validate_webhook_url(url: str) -> str:
-    """Enforce HTTPS-only public webhook URLs and block SSRF to localhost, RFC1918 & cloud metadata IPs."""
+    """Validate a public HTTPS webhook URL at registration."""
+    cleaned, _ = resolve_webhook_url(url, allow_unresolved=True)
+    return cleaned
+
+
+def resolve_webhook_url(url: str, *, allow_unresolved: bool = False) -> tuple[str, list[str]]:
+    """Return validated public IP addresses that can be used directly for delivery."""
     cleaned = (url or "").strip()
     parsed = urlsplit(cleaned)
     if parsed.scheme.lower() != "https":
@@ -92,6 +98,9 @@ def validate_webhook_url(url: str) -> str:
         raise ValueError("Webhook URL must include a valid hostname.")
     if host in _BLOCKED_WEBHOOK_HOSTS or any(host.endswith(sfx) for sfx in _BLOCKED_WEBHOOK_SUFFIXES):
         raise ValueError(f"Webhook host '{host}' is forbidden (internal/loopback/metadata target).")
+    port = parsed.port
+    if port == 0:
+        raise ValueError("Webhook URL must use a valid port.")
 
     # 1. Direct IP literal check (IPv4, IPv6, IPv4-mapped IPv6)
     try:
@@ -102,18 +111,20 @@ def validate_webhook_url(url: str) -> str:
     if literal_ip is not None:
         if _is_forbidden_ip(literal_ip):
             raise ValueError(f"Webhook IP '{literal_ip}' is forbidden (non-public address).")
-        return cleaned
+        return cleaned, [str(literal_ip)]
 
     if "." not in host:
         raise ValueError(f"Webhook host '{host}' must be a fully qualified public domain name.")
 
     # 2. DNS resolution check: if hostname resolves, every resolved address MUST be public
     try:
-        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        # Unresolvable synthetic/offline domains (e.g. RFC 2606 .example) remain allowed at registration
-        return cleaned
+        infos = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        if allow_unresolved:
+            return cleaned, []
+        raise ValueError("Webhook hostname could not be resolved.") from exc
 
+    addresses = []
     for _family, _socktype, _proto, _canonname, sockaddr in infos:
         resolved_str = str(sockaddr[0]).split("%", 1)[0]
         resolved_ip = ipaddress.ip_address(resolved_str)
@@ -121,7 +132,10 @@ def validate_webhook_url(url: str) -> str:
             raise ValueError(
                 f"Webhook host '{host}' resolves to forbidden non-public IP '{resolved_ip}'."
             )
-    return cleaned
+        addresses.append(str(resolved_ip))
+    if not addresses and not allow_unresolved:
+        raise ValueError("Webhook hostname has no public addresses.")
+    return cleaned, list(dict.fromkeys(addresses))
 
 
 def record_audit_log(

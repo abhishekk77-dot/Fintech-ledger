@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import socket
+
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -10,7 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from fintech_engine.api.app import create_app
 from fintech_engine.db.models import Account, OutboxEvent
 from fintech_engine.db.session import session_scope
-from fintech_engine.ledger.outbox import OutboxRelayWorker, verify_webhook_signature
+from fintech_engine.ledger.outbox import verify_webhook_signature
 from fintech_engine.worker import run_worker_cycle
 
 
@@ -117,7 +121,9 @@ def test_self_serve_shadow_mode_risk_policy_and_usage_metering(pg_config, pg_eng
     assert usage["metrics"]["transfers_posted"] == 1
 
 
-def test_dual_key_rotation_revocation_webhook_dlq_and_background_worker(pg_config, pg_engine_and_factory) -> None:
+def test_dual_key_rotation_revocation_webhook_dlq_and_background_worker(
+    pg_config, pg_engine_and_factory, monkeypatch
+) -> None:
     """Verify zero-downtime key rotation, revocation, per-tenant webhook DLQ replay, audit logs & worker."""
     pg_config.auth.require_auth = True
     app = create_app(pg_config)
@@ -142,31 +148,87 @@ def test_dual_key_rotation_revocation_webhook_dlq_and_background_worker(pg_confi
     assert client.get("/v1/saas/risk-policy", headers=old_hdr).status_code == 401
     assert client.get("/v1/saas/risk-policy", headers=new_hdr).status_code == 200
 
-    # 3. Register per-tenant webhook, simulate 3 delivery failures -> DLQ -> replay succeeds with per-tenant HMAC!
-    wh = client.post("/v1/saas/webhooks", headers=new_hdr, json={"url": "https://hooks.payops.example/v1"}).json()
-    wh_secret = wh["hmac_secret"]
+    # 3. Two subscribers share a resolved address but each uses its own hostname and signing secret.
+    def resolve(host, port, *, type):
+        assert host in {"primary.webhook.example", "backup.webhook.example"}
+        return [(socket.AF_INET, type, socket.IPPROTO_TCP, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    hooks = {}
+    for host in ("primary.webhook.example", "backup.webhook.example"):
+        registered = client.post(
+            "/v1/saas/webhooks", headers=new_hdr,
+            json={"url": f"https://{host}/v1?source=ledger", "subscribed_events": ["ledger.deposit.posted"]},
+        )
+        assert registered.status_code == 201
+        hooks[host] = registered.json()
+
+    backup_outcomes = iter([503, httpx.ReadTimeout("timed out"), 302, 503, 204])
+    webhook_requests: list[httpx.Request] = []
+
+    def deliver(_transport, request: httpx.Request) -> httpx.Response:
+        webhook_requests.append(request)
+        host = request.headers["Host"]
+        assert request.method == "POST"
+        assert str(request.url) == "https://93.184.216.34/v1?source=ledger"
+        assert request.extensions["sni_hostname"] == host
+        assert request.headers["X-Webhook-Event-Type"] == "ledger.deposit.posted"
+        assert request.headers["Content-Type"] == "application/json"
+        assert verify_webhook_signature(
+            json.loads(request.content), request.headers["X-Webhook-Signature"], hooks[host]["hmac_secret"]
+        )
+        if host == "primary.webhook.example":
+            return httpx.Response(204)
+        outcome = next(backup_outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return httpx.Response(outcome, headers={"Location": "https://redirect.webhook.example/"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", deliver)
 
     acct = client.post("/v1/accounts", headers=new_hdr, json={"owner_id": "u1", "currency": "USD"}).json()["available_account"]["id"]
+    with session_scope(app.state.session_factory, tenant_id=t["live_namespace"]) as s:
+        s.add(OutboxEvent(tenant_id=t["live_namespace"], event_type="unsubscribed", aggregate_id=acct))
     client.post("/v1/deposits", headers={**new_hdr, "Idempotency-Key": "dlq-dep"}, json={"destination_account_id": acct, "amount_minor": 5_000, "currency": "USD"})
 
-    failing_worker = OutboxRelayWorker(
-        webhook_secret="unused",
-        max_attempts=3,
-        delivery_fn=lambda _ev, _sig: (_ for _ in ()).throw(RuntimeError("503 Downstream Unavailable")),
-    )
-    for _ in range(3):
+    for attempt in range(1, 4):
+        worker_report = run_worker_cycle(pg_config, checkpoint=False)
+        assert worker_report["namespaces"][t["live_namespace"]]["relayed_outbox"] == 0
         with session_scope(app.state.session_factory, tenant_id=t["live_namespace"]) as s:
-            failing_worker.relay_batch(s, batch_size=10)
+            event = s.scalars(select(OutboxEvent).where(OutboxEvent.event_type == "ledger.deposit.posted")).one()
+            assert event.attempt_count == attempt
+            assert event.published is False and event.published_at is None
+            assert event.dead_lettered == (attempt == 3)
+            assert set(event.delivery_signatures_json) == {hooks["primary.webhook.example"]["endpoint_id"]}
 
     with session_scope(app.state.session_factory, tenant_id=t["live_namespace"]) as s:
         dlq_ev = s.execute(select(OutboxEvent).where(OutboxEvent.dead_lettered.is_(True))).scalar_one()
         dlq_id = dlq_ev.id
         dlq_payload = dlq_ev.payload_json
+        unmatched = s.scalars(select(OutboxEvent).where(OutboxEvent.event_type == "unsubscribed")).one()
+        assert not unmatched.published and unmatched.attempt_count == 0
+
+    failed_replay = client.post(f"/v1/saas/outbox/{dlq_id}/replay-dlq", headers=new_hdr)
+    assert failed_replay.status_code == 502
+    assert failed_replay.json()["published"] is False
+    with session_scope(app.state.session_factory, tenant_id=t["live_namespace"]) as s:
+        event = s.get(OutboxEvent, dlq_id)
+        assert event.dead_lettered and event.attempt_count == 4
+        assert "503" in event.last_error
 
     replayed = client.post(f"/v1/saas/outbox/{dlq_id}/replay-dlq", headers=new_hdr)
     assert replayed.status_code == 200
     assert replayed.json()["published"] is True
-    assert verify_webhook_signature(dlq_payload, replayed.json()["signature_hmac"], wh_secret)
+    assert verify_webhook_signature(
+        dlq_payload, replayed.json()["signature_hmac"], hooks["primary.webhook.example"]["hmac_secret"]
+    )
+    with session_scope(app.state.session_factory, tenant_id=t["live_namespace"]) as s:
+        event = s.get(OutboxEvent, dlq_id)
+        assert event.published_at and not event.dead_lettered and event.last_error is None
+        assert event.attempt_count == 5
+    assert [request.headers["Host"] for request in webhook_requests].count("primary.webhook.example") == 1
+    assert len(webhook_requests) == 6
+    assert {request.headers["X-Webhook-Event-Id"] for request in webhook_requests} == {str(dlq_id)}
 
     # 4. Verify immutable audit logs captured tenant lifecycle & key rotation/revocation
     logs = client.get("/v1/saas/audit-logs", headers=new_hdr).json()
