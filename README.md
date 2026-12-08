@@ -25,19 +25,83 @@ Most payment systems break in one of three places under real production traffic.
 ## System Architecture
 
 ```mermaid
-flowchart LR
-    Client["B2B Customer Backend (fl_test_* / fl_live_*)"] --> Auth["RBAC + Rate Limiter + BOLA Guard"]
-    Auth --> Idem["Idempotency Lock (Tenant-Scoped SHA-256)"]
-    Idem --> Vel["Velocity Store (Redis Lua + In-Flight Burst + Mule Fan-In)"]
-    Vel --> Rules["Deterministic Rules (OFAC / Hard Velocity / VIP / Mule Ring)"]
-    Rules -->|"PASS_TO_ML"| ONNX["ONNX Runtime Scorer (<0.1ms p99 + Circuit Breaker)"]
-    ONNX -->|"APPROVE"| Ledger["ACID Double-Entry Ledger (Ordered FOR UPDATE + 16 Fee Shards)"]
-    ONNX -->|"HOLD / DECLINE"| SHAP["Lazy C++ TreeSHAP (Top-3 Reason Codes)"]
-    SHAP --> Ledger
-    Ledger --> PG[("PostgreSQL 16/18 (FORCE RLS + Zero-Sum & Immutability Triggers)")]
-    PG --> Worker["Background Worker (SKIP LOCKED Outbox, Hold Expiry, Merkle Checkpoints)"]
-    Worker -->|"HTTPS + Per-Tenant HMAC-SHA256 (SSRF-Guarded)"| Webhook["Customer Webhook Endpoint"]
+flowchart TD
+    classDef edge fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff,font-weight:bold
+    classDef risk fill:#7c3aed,stroke:#4c1d95,color:#ffffff,font-weight:bold
+    classDef ledger fill:#047857,stroke:#064e3b,color:#ffffff,font-weight:bold
+    classDef db fill:#0f172a,stroke:#334155,color:#f8fafc,font-weight:bold
+    classDef async fill:#b45309,stroke:#78350f,color:#ffffff,font-weight:bold
+
+    subgraph L1["1. Multi-Tenant API Gateway & Security Boundary"]
+        direction LR
+        Client["B2B Customer App
+fl_test_* Sandbox / fl_live_* Live"]:::edge
+        Gateway["FastAPI Gateway
+RBAC Scopes · Plan Rate Limiter
+BOLA Ownership · Tenant Idempotency"]:::edge
+        Client --> Gateway
+    end
+
+    subgraph L2["2. Millisecond Fraud & Risk Engine"]
+        direction TB
+        subgraph L2A["Pre-ML Guardrails"]
+            direction LR
+            Velocity["Velocity & Graph Store
+Redis Lua · In-Flight Burst
+Mule-Ring Fan-In"]:::risk
+            Rules["Deterministic Rules Engine
+OFAC Blocklist · Hard Velocity
+VIP Allowlist · Mule Fan-In"]:::risk
+            Velocity --> Rules
+        end
+        subgraph L2B["ML Scoring & Explainability"]
+            direction LR
+            ONNX["ONNX Runtime Scorer
+<0.1ms p99 · Platt Calibrated
+Stateful Circuit Breaker"]:::risk
+            SHAP["Lazy C++ TreeSHAP
+Runs ONLY on HOLD / DECLINE
++ Per-Tenant Shadow Mode"]:::risk
+            ONNX -->|"HOLD / DECLINE"| SHAP
+        end
+        Rules -->|"PASS_TO_ML"| ONNX
+    end
+
+    subgraph L3["3. ACID Double-Entry Ledger & Storage"]
+        direction LR
+        Ledger["Ledger Core Service
+Integer Minor Units (BIGINT)
+Ordered FOR UPDATE · 16 Fee Shards
+Daily Caps · 4-Leg FX · Partial Holds"]:::ledger
+        PG[("PostgreSQL 16 / 18
+FORCE ROW LEVEL SECURITY (12 tables)
+Deferred Zero-Sum & Append-Only Triggers
+SHA-256 Hash Chain + Merkle Roots")]:::db
+        Ledger <--> PG
+    end
+
+    subgraph L4["4. Async Delivery, Audit & Observability"]
+        direction LR
+        Worker["Background Worker
+SKIP LOCKED Outbox Relay
+Hold Expiry · Merkle Checkpoints"]:::async
+        Webhook["Customer Webhooks & Ops
+HTTPS + HMAC-SHA256 · SSRF Guard · DLQ
+Streamlit Dashboard · /metrics · PSI Drift"]:::async
+        Worker --> Webhook
+    end
+
+    Gateway --> Velocity
+    ONNX -->|"APPROVE (Fast Path)"| Ledger
+    SHAP -->|"Escrow HOLD / Log DECLINE"| Ledger
+    PG -->|"Transactional Outbox & Audit"| Worker
 ```
+
+### How a Request Flows (End to End)
+1. **Auth, Isolation & Idempotency**: Every request authenticates via SHA-256 hashed `fl_test_*` / `fl_live_*` keys, enforces per-plan rate limits + BOLA ownership, locks its tenant-scoped `Idempotency-Key`, and sets transaction-local `SET LOCAL app.current_tenant_id` in PostgreSQL.
+2. **Real-Time Risk Scoring (`< 0.1 ms` happy path)**: Reserves an in-flight velocity slot, evaluates deterministic rules, and runs zero-pickle ONNX inference against the tenant's custom `(t_low, t_high)` thresholds. Lazy C++ TreeSHAP runs **only** when a transaction is `HOLD` or `DECLINE`.
+3. **ACID Double-Entry Settlement**: Locks participating accounts in strictly ascending `account_id` order (`FOR UPDATE`), checks linearizable 24h outbound spend caps, routes platform fees across 16 sharded accounts, and commits balanced integer legs + an `OutboxEvent` in one atomic PostgreSQL transaction.
+4. **Reliable Async Delivery & Audit**: The background worker claims outbox rows with `FOR UPDATE SKIP LOCKED`, validates destination URLs against SSRF, signs payloads with the tenant's `whsec_*` HMAC-SHA256 secret, expires stale holds, and seals batches into SHA-256 Merkle checkpoints.
 
 For deep-dive database invariants, locking proofs, RLS policies, and the AppSec threat model, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
