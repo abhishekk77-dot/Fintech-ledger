@@ -25,6 +25,9 @@ class RulesEngine:
         self._blocklist = {x.lower() for x in self.config.blocklisted_owners}
         self._allowlist = {x.lower() for x in self.config.allowlisted_owners}
 
+    def is_allowlisted(self, sender_owner: str) -> bool:
+        return sender_owner.lower() in self._allowlist
+
     def evaluate(
         self,
         sender_owner: str,
@@ -57,7 +60,7 @@ class RulesEngine:
             return RuleEvaluation(action="DECLINE", rule_version=self.config.version, triggered_rules=triggered)
 
         # 3. VIP allowlist bypass (audited)
-        if sender_owner.lower() in self._allowlist:
+        if self.is_allowlisted(sender_owner):
             triggered.append(
                 {
                     "rule_id": "VIP_ALLOWLIST_BYPASS",

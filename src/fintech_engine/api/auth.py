@@ -33,10 +33,13 @@ class CallerPrincipal:
     rls_tenant_id: str = "default"  # Passed directly into Postgres SET LOCAL app.current_tenant_id
     org_id: str | None = None
     mode: str = "default"  # sandbox | live | default
+    mandate_id: str | None = None
 
     @property
     def tenant_id(self) -> str:
         """Composite idempotency tenant key isolating both B2B orgs and BOLA end-users."""
+        if self.mandate_id is not None:
+            return f"{self.rls_tenant_id}:mandate:{self.mandate_id}"
         if self.owner_id != "*":
             return f"{self.rls_tenant_id}:{self.owner_id}"
         return self.rls_tenant_id if self.rls_tenant_id != "default" else self.key_id
@@ -122,6 +125,7 @@ class RBACAuthorizer:
                 rls_tenant_id=make_tenant_namespace(rec.tenant_id, rec.mode),
                 org_id=rec.tenant_id,
                 mode=rec.mode,
+                mandate_id=rec.mandate_id,
             )
             return principal, int(tenant.rate_limit_rpm)
 
@@ -130,6 +134,7 @@ class RBACAuthorizer:
         api_key: str | None,
         required_scope: str,
         client_host: str = "unknown",
+        alternate_scope: str | None = None,
     ) -> CallerPrincipal:
         # Always authenticate if a DB-issued fl_test_/fl_live_ key is supplied (enables multi-tenant testing even in dev!)
         if api_key:
@@ -138,7 +143,8 @@ class RBACAuthorizer:
             if db_hit is not None:
                 principal, rpm = db_hit
                 self.rate_limiter.check(f"tenant:{principal.rls_tenant_id}", limit_rpm=rpm)
-                if not principal.has_scope(required_scope):
+                scope = alternate_scope if principal.mandate_id is not None else required_scope
+                if scope is None or not principal.has_scope(scope):
                     raise HTTPException(
                         status_code=403,
                         detail=f"API key '{principal.key_id}' lacks required scope '{required_scope}'.",
@@ -173,13 +179,17 @@ class RBACAuthorizer:
         self.rate_limiter.check(f"ip:{client_host}")
         return principal
 
-    def dependency(self, required_scope: str) -> Callable[..., CallerPrincipal]:
+    def dependency(
+        self, required_scope: str, *, alternate_scope: str | None = None
+    ) -> Callable[..., CallerPrincipal]:
         def _dep(
             request: Request,
             x_api_key: str | None = Header(default=None, alias="X-API-Key"),
         ) -> CallerPrincipal:
             host = request.client.host if request.client else "unknown"
-            return self.authenticate_and_authorize(x_api_key, required_scope, client_host=host)
+            return self.authenticate_and_authorize(
+                x_api_key, required_scope, client_host=host, alternate_scope=alternate_scope
+            )
 
         return _dep
 

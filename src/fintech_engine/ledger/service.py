@@ -376,18 +376,36 @@ class LedgerService:
                 f"({mandate.spent_total_minor + amount_minor} > {mandate.max_total_minor})."
             )
 
-        # Linearizable 24h net mandate spend (debits minus any released hold refunds on this mandate)
+        # Credit a hold resolution only while its original debit is in the same window.
         since = now - timedelta(hours=24)
-        stmt = (
+        authorization_in_window = (
+            select(LedgerLine.id)
+            .where(
+                LedgerLine.journal_entry_id == Hold.hold_entry_id,
+                LedgerLine.account_id == mandate.source_account_id,
+                LedgerLine.signed_amount_minor < 0,
+                LedgerLine.created_at >= since,
+            )
+            .exists()
+        )
+        debits = (
             select(func.coalesce(func.sum(-LedgerLine.signed_amount_minor), 0))
             .join(JournalEntry, JournalEntry.id == LedgerLine.journal_entry_id)
             .where(
                 JournalEntry.mandate_id == mandate.id,
                 LedgerLine.account_id == mandate.source_account_id,
                 LedgerLine.created_at >= since,
+                JournalEntry.entry_type.in_(["TRANSFER", "HOLD_PLACE"]),
+                LedgerLine.signed_amount_minor < 0,
             )
         )
-        spent_24h = max(0, int(session.execute(stmt).scalar_one()))
+        refunds = select(func.coalesce(func.sum(Hold.amount_minor - Hold.captured_amount_minor), 0)).where(
+            Hold.mandate_id == mandate.id,
+            Hold.status.in_(["CAPTURED", "RELEASED", "EXPIRED"]),
+            authorization_in_window,
+        )
+        net_spend = select(debits.scalar_subquery() - refunds.scalar_subquery())
+        spent_24h = max(0, int(session.execute(net_spend).scalar_one()))
         if spent_24h + amount_minor > mandate.max_daily_minor:
             raise MandateViolationError(
                 f"Mandate '{mandate_id}' 24h daily limit exceeded "
@@ -786,7 +804,9 @@ class LedgerService:
                 currency=ccy,
                 amount_minor=amount_minor,
             )
-        fee_minor = self.compute_fee_minor(amount_minor, charge_fee=charge_fee, fee_bps_override=fee_bps_override)
+        fee_bps = self.config.platform_fee_bps if fee_bps_override is None else int(fee_bps_override)
+        authorized_fee_bps = max(0, fee_bps) if charge_fee else 0
+        fee_minor = self.compute_fee_minor(amount_minor, fee_bps_override=authorized_fee_bps)
         exp_ts = expires_at or (datetime.now(UTC) + timedelta(hours=self.config.default_hold_ttl_hours))
         if exp_ts.tzinfo is None:
             exp_ts = exp_ts.replace(tzinfo=UTC)
@@ -800,7 +820,12 @@ class LedgerService:
             effective_at=effective_at,
             description=description,
             tenant_id=tenant_id,
-            metadata={**(metadata or {}), "destination_account_id": destination_account_id, "fee_minor": fee_minor},
+            metadata={
+                **(metadata or {}),
+                "destination_account_id": destination_account_id,
+                "fee_minor": fee_minor,
+                "gross_amount_minor": amount_minor,
+            },
             enforce_daily_limit_for=source_account_id,
             daily_limit_override=daily_limit_override,
             legs=[
@@ -819,6 +844,7 @@ class LedgerService:
             amount_minor=amount_minor,
             captured_amount_minor=0,
             fee_minor=fee_minor,
+            fee_bps=authorized_fee_bps,
             status="OPEN",
             mandate_id=mandate_id,
             expires_at=exp_ts,
@@ -849,6 +875,12 @@ class LedgerService:
     ) -> tuple[JournalEntry, Hold]:
         """Atomically settle an OPEN hold (full OR partial capture, returning unused remainder to sender)."""
         hold = self._lock_open_hold(session, hold_id)
+        expires_at = hold.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at <= datetime.now(UTC):
+            raise HoldStateError(f"Hold {hold_id} has expired.")
+
         cap_amt = hold.amount_minor if capture_amount_minor is None else int(capture_amount_minor)
         if cap_amt <= 0 or cap_amt > hold.amount_minor:
             raise HoldStateError(
@@ -858,9 +890,12 @@ class LedgerService:
         remainder = hold.amount_minor - cap_amt
         if remainder > 0 and hold.mandate_id is not None:
             self._refund_mandate_spend(session, hold.mandate_id, remainder)
-        # Scale fee proportionally to the actually captured amount
-        charge_fee = hold.fee_minor > 0
-        eff_fee = self.compute_fee_minor(cap_amt, charge_fee=charge_fee)
+        if cap_amt == hold.amount_minor:
+            eff_fee = hold.fee_minor
+        elif hold.fee_bps is not None:
+            eff_fee = self.compute_fee_minor(cap_amt, fee_bps_override=hold.fee_bps)
+        else:
+            eff_fee = hold.fee_minor * cap_amt // hold.amount_minor
         net_to_dest = cap_amt - eff_fee
 
         eid = f"je_{uuid.uuid4().hex}"
@@ -1009,6 +1044,8 @@ class LedgerService:
         orig = session.execute(q_orig).scalar_one_or_none()
         if orig is None:
             raise LedgerError(f"Original journal entry {original_entry_id} not found.")
+        if orig.entry_type not in {"DEPOSIT", "TRANSFER", "FX_TRANSFER", "HOLD_CAPTURE"}:
+            raise LedgerError(f"Entry type {orig.entry_type} cannot be reversed.")
 
         existing_rev = session.execute(
             select(JournalEntry).where(
@@ -1029,8 +1066,25 @@ class LedgerService:
         if not orig_lines:
             raise LedgerError(f"Original journal entry {original_entry_id} has no lines.")
 
+        original_deltas: dict[tuple[str, str], int] = {}
+        for line in orig_lines:
+            key = (line.account_id, line.currency)
+            original_deltas[key] = original_deltas.get(key, 0) + line.signed_amount_minor
+
+        risk_entry_id = original_entry_id
+        if orig.entry_type == "HOLD_CAPTURE":
+            hold = session.scalars(select(Hold).where(Hold.resolution_entry_id == orig.id)).one_or_none()
+            if hold is None or hold.status != "CAPTURED":
+                raise LedgerError(f"Capture entry {orig.id} has no resolved hold.")
+            # Remove the reserve movement. The reversal refunds the payer's available account.
+            held_key = (hold.held_account_id, hold.currency)
+            source_key = (hold.source_account_id, hold.currency)
+            original_deltas[held_key] += hold.amount_minor
+            original_deltas[source_key] = original_deltas.get(source_key, 0) - hold.amount_minor
+            risk_entry_id = hold.hold_entry_id
+
         # Lock accounts in sorted order BEFORE checking whether chargeback needs loss-receivable absorption
-        acct_ids = [line.account_id for line in orig_lines]
+        acct_ids = [account_id for account_id, _ in original_deltas]
         if is_chargeback:
             for ccy in {line.currency.upper() for line in orig_lines}:
                 self.bootstrap_system_accounts(session, ccy, tenant_id=orig.tenant_id)
@@ -1040,9 +1094,11 @@ class LedgerService:
         reversed_legs: list[PostingLeg] = []
         absorbed_shortfall_minor = 0
 
-        for line in orig_lines:
-            rev_amt = -line.signed_amount_minor
-            acct = locked_accts[line.account_id]
+        for (account_id, currency), original_delta in original_deltas.items():
+            if original_delta == 0:
+                continue
+            rev_amt = -original_delta
+            acct = locked_accts[account_id]
             if is_chargeback and rev_amt < 0 and not acct.allow_negative:
                 needed = -rev_amt
                 available = max(acct.balance_minor, 0)
@@ -1050,16 +1106,16 @@ class LedgerService:
                     shortfall = needed - available
                     absorbed_shortfall_minor += shortfall
                     if available > 0:
-                        reversed_legs.append(PostingLeg(line.account_id, -available, line.currency))
+                        reversed_legs.append(PostingLeg(account_id, -available, currency))
                     reversed_legs.append(
                         PostingLeg(
-                            make_system_account_id("cbloss", line.currency, orig.tenant_id),
+                            make_system_account_id("cbloss", currency, orig.tenant_id),
                             -shortfall,
-                            line.currency,
+                            currency,
                         )
                     )
                     continue
-            reversed_legs.append(PostingLeg(line.account_id, rev_amt, line.currency))
+            reversed_legs.append(PostingLeg(account_id, rev_amt, currency))
 
         rev_entry = self.post_journal_entry(
             session=session,
@@ -1089,7 +1145,7 @@ class LedgerService:
                 )
             )
             ra = session.execute(
-                select(RiskAssessment).where(RiskAssessment.journal_entry_id == original_entry_id)
+                select(RiskAssessment).where(RiskAssessment.journal_entry_id == risk_entry_id)
             ).scalar_one_or_none()
             if ra is not None:
                 ra.true_label = 1

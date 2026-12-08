@@ -69,7 +69,7 @@ def test_partial_hold_capture_and_automatic_hold_expiration(pg_config, pg_engine
 
         # Hold 1: $100.00 authorized, will partially capture $73.50
         _, h_partial = ledger.place_hold(
-            s, src_av.id, src_held.id, dst_av.id, 10_000, "USD", charge_fee=True
+            s, src_av.id, src_held.id, dst_av.id, 10_000, "USD", fee_bps_override=225
         )
         # Hold 2: $50.00 already expired 2 hours ago
         _, h_expired = ledger.place_hold(
@@ -90,11 +90,17 @@ def test_partial_hold_capture_and_automatic_hold_expiration(pg_config, pg_engine
             dst_av.id,
             3_000,
             "USD",
-            charge_fee=False,
+            fee_bps_override=225,
             expires_at=datetime.now(UTC) + timedelta(hours=24),
         )
         src_id, held_id, dst_id = src_av.id, src_held.id, dst_av.id
         h_partial_id, h_expired_id, h_active_id = h_partial.id, h_expired.id, h_active.id
+        hold_entry_id = h_partial.hold_entry_id
+
+    expired_capture = client.post(f"/v1/holds/{h_expired_id}/capture")
+    assert expired_capture.status_code == 409
+    assert "expired" in expired_capture.json()["detail"]
+    assert client.post(f"/v1/entries/{hold_entry_id}/chargeback", json={}).status_code == 400
 
     # 1. Partial capture $73.50 (7350 minor) out of $100.00 -> $26.50 returned to guest!
     cap = client.post(
@@ -105,8 +111,8 @@ def test_partial_hold_capture_and_automatic_hold_expiration(pg_config, pg_engine
     body = cap.json()
     assert body["captured_amount_minor"] == 7_350
     assert body["released_remainder_minor"] == 2_650
-    # Fee is 0.50% of 7350 = 36 cents -> merchant gets 7314 cents
-    assert client.get(f"/v1/accounts/{dst_id}").json()["balance_minor"] == 7_314
+    # The authorized 2.25% rate charges 165 minor units on the partial capture.
+    assert client.get(f"/v1/accounts/{dst_id}").json()["balance_minor"] == 7_185
 
     # 2. Automatic hold expiration sweeps ONLY h_expired, leaving h_active OPEN
     exp = client.post("/v1/holds/expire")
@@ -120,6 +126,16 @@ def test_partial_hold_capture_and_automatic_hold_expiration(pg_config, pg_engine
     # Verify h_active still open
     open_holds = client.get("/v1/holds?status=OPEN").json()
     assert [h["id"] for h in open_holds] == [h_active_id]
+    assert client.post(f"/v1/holds/{h_active_id}/capture").status_code == 200
+    assert client.get(f"/v1/accounts/{dst_id}").json()["balance_minor"] == 7_185 + 3_000 - 67
+    chargeback = client.post(f"/v1/entries/{body['resolution_entry_id']}/chargeback", json={})
+    assert chargeback.status_code == 200
+    assert client.get(f"/v1/accounts/{src_id}").json()["balance_minor"] == 39_650 + 7_350
+    assert client.get(f"/v1/accounts/{held_id}").json()["balance_minor"] == 0
+    assert client.get(f"/v1/accounts/{dst_id}").json()["balance_minor"] == 3_000 - 67
+    assert client.post(
+        f"/v1/entries/{chargeback.json()['chargeback_entry_id']}/chargeback", json={}
+    ).status_code == 400
     assert client.get("/v1/reconcile").json()["passed"] is True
 
 

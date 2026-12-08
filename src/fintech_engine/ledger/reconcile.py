@@ -73,52 +73,69 @@ def verify_merkle_inclusion_proof(
     return hmac.compare_digest(current, expected_merkle_root)
 
 
+def _checkpoint_entries(
+    checkpoint: LedgerCheckpoint,
+    entries: list[JournalEntry],
+    entries_by_id: dict[str, JournalEntry],
+) -> list[JournalEntry]:
+    if checkpoint.entry_ids_json is None:
+        members = entries[: checkpoint.entry_count]
+    else:
+        members = [entries_by_id[entry_id] for entry_id in checkpoint.entry_ids_json if entry_id in entries_by_id]
+    if (
+        not members
+        or len(members) != checkpoint.entry_count
+        or len({member.id for member in members}) != len(members)
+        or members[-1].id != checkpoint.last_entry_id
+        or any(member.tenant_id != checkpoint.tenant_id for member in members)
+    ):
+        raise ValueError(f"Checkpoint {checkpoint.id} membership does not match ledger history.")
+    return members
+
+
 def build_merkle_inclusion_proof(
     session: Session,
     entry_id: str,
     checkpoint_id: int | None = None,
 ) -> dict[str, Any]:
     """Build a verifiable Merkle inclusion receipt for a sealed JournalEntry in the current RLS namespace."""
+    entry = session.get(JournalEntry, entry_id)
+    if entry is None:
+        raise LookupError(f"Journal entry '{entry_id}' not found.")
+
+    query = select(LedgerCheckpoint).where(LedgerCheckpoint.tenant_id == entry.tenant_id)
+    if checkpoint_id is not None:
+        query = query.where(LedgerCheckpoint.id == checkpoint_id)
+    checkpoints = session.scalars(query.order_by(LedgerCheckpoint.id.desc())).all()
+    if checkpoint_id is not None and not checkpoints:
+        raise LookupError(f"Merkle checkpoint {checkpoint_id} not found.")
+
     entries = list(
         session.execute(
-            select(JournalEntry).order_by(JournalEntry.created_at.asc(), JournalEntry.id.asc())
+            select(JournalEntry)
+            .where(JournalEntry.tenant_id == entry.tenant_id)
+            .order_by(JournalEntry.created_at.asc(), JournalEntry.id.asc())
         )
         .scalars()
         .all()
     )
-    index_by_id = {e.id: idx for idx, e in enumerate(entries)}
-    if entry_id not in index_by_id:
-        raise LookupError(f"Journal entry '{entry_id}' not found.")
-
-    leaf_index = index_by_id[entry_id]
-    entry = entries[leaf_index]
-
-    if checkpoint_id is not None:
-        cp = session.get(LedgerCheckpoint, checkpoint_id)
-        if cp is None:
-            raise LookupError(f"Merkle checkpoint {checkpoint_id} not found.")
-        if cp.entry_count <= leaf_index:
-            raise LookupError(
-                f"Journal entry '{entry_id}' (index {leaf_index}) is not included in checkpoint {checkpoint_id} "
-                f"(covers {cp.entry_count} entries)."
-            )
+    entries_by_id = {entry.id: entry for entry in entries}
+    legacy_index = next(index for index, member in enumerate(entries) if member.id == entry.id)
+    for cp in checkpoints:
+        if cp.entry_ids_json is None:
+            included = legacy_index < cp.entry_count
+        else:
+            included = entry_id in cp.entry_ids_json
+        if included:
+            members = _checkpoint_entries(cp, entries, entries_by_id)
+            break
     else:
-        cp = session.execute(
-            select(LedgerCheckpoint)
-            .where(LedgerCheckpoint.entry_count > leaf_index)
-            .order_by(LedgerCheckpoint.id.desc())
-            .limit(1)
-        ).scalar_one_or_none()
-        if cp is None:
-            raise LookupError(
-                f"Journal entry '{entry_id}' has not yet been sealed into a Merkle checkpoint."
-            )
+        if checkpoint_id is not None:
+            raise LookupError(f"Journal entry '{entry_id}' is not included in checkpoint {checkpoint_id}.")
+        raise LookupError(f"Journal entry '{entry_id}' has not yet been sealed into a Merkle checkpoint.")
 
-    if len(entries) < cp.entry_count or entries[cp.entry_count - 1].id != cp.last_entry_id:
-        raise ValueError(f"Checkpoint {cp.id} prefix mismatch — ledger history may have been tampered with.")
-
-    prefix_hashes = [e.entry_hash for e in entries[: cp.entry_count]]
-    siblings = generate_merkle_proof(prefix_hashes, leaf_index)
+    leaf_index = next(index for index, member in enumerate(members) if member.id == entry_id)
+    siblings = generate_merkle_proof([member.entry_hash for member in members], leaf_index)
 
     # Also independently verify entry_hash against its immutable ledger_lines
     lines = list(
@@ -153,7 +170,9 @@ def create_merkle_checkpoint(session: Session, tenant_id: str = "default") -> Le
     """Persist a tamper-evident Merkle root checkpoint covering all posted journal entries for tenant."""
     entries = list(
         session.execute(
-            select(JournalEntry).order_by(JournalEntry.created_at.asc(), JournalEntry.id.asc())
+            select(JournalEntry)
+            .where(JournalEntry.tenant_id == tenant_id)
+            .order_by(JournalEntry.created_at.asc(), JournalEntry.id.asc())
         )
         .scalars()
         .all()
@@ -166,6 +185,7 @@ def create_merkle_checkpoint(session: Session, tenant_id: str = "default") -> Le
         entry_count=len(entries),
         last_entry_id=entries[-1].id,
         merkle_root=root,
+        entry_ids_json=[entry.id for entry in entries],
     )
     session.add(cp)
     session.flush()
@@ -204,7 +224,7 @@ def run_reconciliation(session: Session) -> ReconciliationReport:
     2. Materialized balance integrity: accounts.balance_minor == SUM(ledger_lines) for every account.
     3. Hold integrity: held_account.balance_minor == SUM(OPEN holds) for every hold account.
     4. Per-entry cryptographic digest integrity: every journal_entry.entry_hash matches its ledger_lines.
-    5. Merkle checkpoint integrity: every saved LedgerCheckpoint Merkle root still matches its prefix.
+    5. Merkle checkpoint integrity: every saved root still matches its checkpoint membership.
     """
     tb_rows = session.execute(
         select(LedgerLine.currency, func.coalesce(func.sum(LedgerLine.signed_amount_minor), 0)).group_by(
@@ -213,48 +233,53 @@ def run_reconciliation(session: Session) -> ReconciliationReport:
     ).all()
     trial_balance = {str(ccy): int(net) for ccy, net in tb_rows}
 
-    line_sums_rows = session.execute(
-        select(LedgerLine.account_id, func.coalesce(func.sum(LedgerLine.signed_amount_minor), 0)).group_by(
+    line_sums = (
+        select(LedgerLine.account_id, func.sum(LedgerLine.signed_amount_minor).label("net_minor")).group_by(
             LedgerLine.account_id
         )
+    ).subquery()
+    open_hold_sums = (
+        select(Hold.held_account_id, func.sum(Hold.amount_minor).label("open_minor"))
+        .where(Hold.status == "OPEN")
+        .group_by(Hold.held_account_id)
+    ).subquery()
+    # Compare balances and their supporting rows in one statement snapshot.
+    balances = session.execute(
+        select(
+            Account.id,
+            Account.code,
+            Account.balance_minor,
+            Account.account_type,
+            func.coalesce(line_sums.c.net_minor, 0),
+            func.coalesce(open_hold_sums.c.open_minor, 0),
+        )
+        .outerjoin(line_sums, line_sums.c.account_id == Account.id)
+        .outerjoin(open_hold_sums, open_hold_sums.c.held_account_id == Account.id)
     ).all()
-    line_sums = {str(aid): int(total) for aid, total in line_sums_rows}
 
-    accounts = list(session.execute(select(Account)).scalars().all())
     mismatched_accounts: list[dict[str, Any]] = []
-    for acct in accounts:
-        expected = line_sums.get(acct.id, 0)
-        if acct.balance_minor != expected:
+    mismatched_holds: list[dict[str, Any]] = []
+    for account_id, code, balance, account_type, expected_balance, expected_held in balances:
+        if balance != expected_balance:
             mismatched_accounts.append(
                 {
-                    "account_id": acct.id,
-                    "code": acct.code,
-                    "materialized_balance_minor": acct.balance_minor,
-                    "ledger_lines_sum_minor": expected,
-                    "drift_minor": acct.balance_minor - expected,
+                    "account_id": account_id,
+                    "code": code,
+                    "materialized_balance_minor": balance,
+                    "ledger_lines_sum_minor": int(expected_balance),
+                    "drift_minor": balance - int(expected_balance),
+                }
+            )
+        if account_type == "HOLD" and balance != expected_held:
+            mismatched_holds.append(
+                {
+                    "held_account_id": account_id,
+                    "balance_minor": balance,
+                    "open_holds_sum_minor": int(expected_held),
                 }
             )
 
-    open_holds_rows = session.execute(
-        select(Hold.held_account_id, func.coalesce(func.sum(Hold.amount_minor), 0))
-        .where(Hold.status == "OPEN")
-        .group_by(Hold.held_account_id)
-    ).all()
-    open_hold_sums = {str(aid): int(total) for aid, total in open_holds_rows}
-
-    mismatched_holds: list[dict[str, Any]] = []
-    for acct in accounts:
-        if acct.account_type == "HOLD":
-            expected_held = open_hold_sums.get(acct.id, 0)
-            if acct.balance_minor != expected_held:
-                mismatched_holds.append(
-                    {
-                        "held_account_id": acct.id,
-                        "balance_minor": acct.balance_minor,
-                        "open_holds_sum_minor": expected_held,
-                    }
-                )
-
+    checkpoints = session.scalars(select(LedgerCheckpoint).order_by(LedgerCheckpoint.id.asc())).all()
     entries = list(
         session.execute(
             select(JournalEntry).order_by(JournalEntry.created_at.asc(), JournalEntry.id.asc())
@@ -277,19 +302,18 @@ def run_reconciliation(session: Session) -> ReconciliationReport:
             corrupted_hashes.append(entry.id)
 
     # 5. Verify Merkle checkpoints (detects whole-entry deletions or historical reordering)
-    checkpoints = list(
-        session.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.id.asc())).scalars().all()
-    )
+    entries_by_id = {entry.id: entry for entry in entries}
+    entries_by_tenant: dict[str, list[JournalEntry]] = {}
+    for entry in entries:
+        entries_by_tenant.setdefault(entry.tenant_id, []).append(entry)
     failed_checkpoints: list[int] = []
     for cp in checkpoints:
-        if len(entries) < cp.entry_count:
+        try:
+            members = _checkpoint_entries(cp, entries_by_tenant.get(cp.tenant_id, []), entries_by_id)
+        except ValueError:
             failed_checkpoints.append(cp.id)
             continue
-        prefix = entries[: cp.entry_count]
-        if prefix[-1].id != cp.last_entry_id:
-            failed_checkpoints.append(cp.id)
-            continue
-        actual_root = compute_merkle_root([e.entry_hash for e in prefix])
+        actual_root = compute_merkle_root([entry.entry_hash for entry in members])
         if actual_root != cp.merkle_root:
             failed_checkpoints.append(cp.id)
 
@@ -314,7 +338,7 @@ def run_reconciliation(session: Session) -> ReconciliationReport:
         mismatched_holds=mismatched_holds,
         corrupted_entry_hashes=corrupted_hashes,
         failed_merkle_checkpoints=failed_checkpoints,
-        total_accounts=len(accounts),
+        total_accounts=len(balances),
         total_ledger_lines=total_lines,
         total_open_holds=total_open_holds,
     )

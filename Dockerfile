@@ -3,9 +3,13 @@ FROM python:3.12-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    UV_NO_DEV=1 \
     UV_LINK_MODE=copy
 
 WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 
 # Install uv binary cleanly
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
@@ -20,6 +24,7 @@ COPY migrations/ migrations/
 COPY alembic.ini ./
 COPY src/ src/
 COPY app/ app/
+COPY data/models/ data/models/
 RUN uv sync --frozen --no-dev
 
 # Run as non-root user for production container hygiene

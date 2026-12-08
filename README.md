@@ -155,6 +155,7 @@ Risk ops can then partially capture (`POST /v1/holds/{hold_id}/capture`) or rele
 | | `POST /v1/deposits` | Fund an account from `SYSTEM:FUNDING` (`treasury:funding` scope) |
 | | `POST /v1/transfers` | Fraud-scored, idempotent transfer with sharded platform fees & optional `mandate_id` |
 | | `POST / GET /v1/mandates`, `POST .../revoke` | **AI-Agent Scoped Spending Mandates**: per-tx, 24h daily, total & recipient caps locked `FOR UPDATE` |
+| | `POST /v1/mandates/{id}/api-key` | Issue a transfer-only credential bound to a mandate and its source account |
 | | `POST /v1/fx-quotes`, `POST /v1/fx-transfers` | Server-authoritative single-use FX quote & 4-leg `ROUND_HALF_EVEN` settlement |
 | **Risk Ops & Audit** | `POST /v1/holds/{id}/capture` & `/release` | Full/partial hold capture or release (`FOR UPDATE` protected; auto-refunds mandate budget) |
 | | `POST /v1/entries/{id}/chargeback` | Double-refund-guarded chargeback with insolvent-merchant loss absorption |
@@ -164,6 +165,8 @@ Risk ops can then partially capture (`POST /v1/holds/{hold_id}/capture`) or rele
 | | `GET /v1/drift`, `/health/live`, `/health/ready`, `/metrics` | PSI feature drift monitor, Kubernetes probes, and `O(1)` Prometheus metrics |
 
 ---
+
+For delegated spending, create a mandate with the tenant payment key, then issue a credential for it. Give the agent the resulting secret and mandate ID. The agent sends the secret in `X-API-Key` and includes its assigned `mandate_id` on every transfer. Revoking the mandate stops new transfers from its credentials.
 
 ## Security & Production Hardening
 

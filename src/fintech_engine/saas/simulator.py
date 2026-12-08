@@ -12,8 +12,6 @@ from sqlalchemy.orm import Session
 
 from fintech_engine.db.models import JournalEntry, RiskAssessment
 
-_IMMUTABLE_RULES = frozenset({"OFAC_SANCTIONS_BLOCKLIST", "VIP_ALLOWLIST_BYPASS"})
-
 
 def _normalize_decision(decision: str) -> str:
     if decision.startswith("SHADOW_"):
@@ -47,23 +45,38 @@ def _evaluate_counterfactual(
     t_high: float,
     hard_velocity_1m_limit: int | None,
     mule_ring_unique_senders_1h_limit: int | None,
-) -> str:
-    # Preserve deterministic sanctions/VIP overrides (independent of numeric thresholds)
-    triggered = assessment.triggered_rules_json or []
-    for tr in triggered:
-        rule_name = str(tr.get("rule", "")) if isinstance(tr, dict) else ""
-        if rule_name in _IMMUTABLE_RULES:
-            return _normalize_decision(assessment.decision)
+) -> str | None:
+    triggered = {
+        rule.get("rule_id") or rule.get("rule")
+        for rule in assessment.triggered_rules_json or []
+        if isinstance(rule, dict)
+    }
+    if "OFAC_SANCTIONS_BLOCKLIST" in triggered:
+        return "DECLINE"
 
     feats = assessment.features_json or {}
     if hard_velocity_1m_limit is not None and float(feats.get("tx_count_1m", 0.0)) >= float(hard_velocity_1m_limit):
         return "DECLINE"
+
+    context = assessment.policy_context_json or {}
+    if "VIP_ALLOWLIST_BYPASS" in triggered or context.get("sender_allowlisted"):
+        return "APPROVE"
+    if "HARD_VELOCITY_CEILING" in triggered and "sender_allowlisted" not in context:
+        return None
+
     if mule_ring_unique_senders_1h_limit is not None and float(feats.get("dest_unique_senders_1h", 0.0)) >= float(
         mule_ring_unique_senders_1h_limit
     ):
         return "HOLD"
 
-    score = float(assessment.risk_score)
+    if assessment.model_profile == "rules_engine":
+        score = context.get("model_score")
+    elif assessment.decision.startswith("FAIL_SAFE_"):
+        score = None
+    else:
+        score = assessment.risk_score
+    if score is None:
+        return None
     if score >= t_high:
         return "DECLINE"
     if score >= t_low:
@@ -81,6 +94,8 @@ def simulate_risk_policy(
     lookback_days: int = 30,
     limit: int = 5000,
     false_positive_friction_minor: int = 1_500,
+    model_profile: str = "ledger_v1",
+    tenant_id: str | None = None,
 ) -> dict[str, Any]:
     """Replay historical RLS-scoped RiskAssessments against a candidate policy without mutating state."""
     if not (0.0 < t_low < t_high < 1.0):
@@ -89,19 +104,15 @@ def simulate_risk_policy(
     t0 = time.perf_counter()
     since = datetime.now(UTC) - timedelta(days=max(1, int(lookback_days)))
 
-    rows = list(
-        session.execute(
-            select(RiskAssessment)
-            .where(
-                RiskAssessment.created_at >= since,
-                RiskAssessment.model_profile.in_(["ledger_v1", "rules_engine"]),
-            )
-            .order_by(RiskAssessment.created_at.desc())
-            .limit(max(1, int(limit)))
-        )
-        .scalars()
-        .all()
+    query = select(RiskAssessment).where(
+        RiskAssessment.created_at >= since,
+        RiskAssessment.model_profile.in_([model_profile, "rules_engine"]),
     )
+    if tenant_id is not None:
+        query = query.where(RiskAssessment.tenant_id == tenant_id)
+    rows = session.scalars(
+        query.order_by(RiskAssessment.created_at.desc(), RiskAssessment.id.desc()).limit(max(1, int(limit)))
+    ).all()
 
     # Bulk-load linked JournalEntry gross amounts in one query (zero N+1)
     entry_ids = [r.journal_entry_id for r in rows if r.journal_entry_id]
@@ -125,6 +136,7 @@ def simulate_risk_policy(
     baseline_false_positives = 0
     simulated_false_positives = 0
     total_changed = 0
+    total_unreplayable = 0
 
     for r in rows:
         base_dec = _normalize_decision(r.decision)
@@ -135,6 +147,9 @@ def simulate_risk_policy(
             hard_velocity_1m_limit=hard_velocity_1m_limit,
             mule_ring_unique_senders_1h_limit=mule_ring_unique_senders_1h_limit,
         )
+        if sim_dec is None:
+            total_unreplayable += 1
+            continue
         amt = _infer_amount_minor(r, entry_amounts)
 
         baseline_counts[base_dec] = baseline_counts.get(base_dec, 0) + 1
@@ -184,6 +199,8 @@ def simulate_risk_policy(
             "lookback_days": lookback_days,
         },
         "total_evaluated": len(rows),
+        "total_replayed": len(rows) - total_unreplayable,
+        "total_unreplayable": total_unreplayable,
         "total_changed": total_changed,
         "baseline_counts": baseline_counts,
         "simulated_counts": simulated_counts,

@@ -8,13 +8,21 @@ from __future__ import annotations
 
 import concurrent.futures
 import math
+from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
 from fintech_engine.api.app import create_app
+from fintech_engine.db import models
 from fintech_engine.db.models import RiskAssessment, SpendingMandate
 from fintech_engine.db.session import session_scope
-from fintech_engine.ledger.reconcile import run_reconciliation, verify_merkle_inclusion_proof
+from fintech_engine.ledger.reconcile import (
+    build_merkle_inclusion_proof,
+    create_merkle_checkpoint,
+    run_reconciliation,
+    verify_merkle_inclusion_proof,
+)
 from fintech_engine.ledger.service import LedgerService, MandateViolationError
 
 
@@ -281,6 +289,29 @@ def test_ai_agent_spending_mandates_lifecycle_allowlist_partial_hold_refund_revo
     assert m_resp.status_code == 201
     mid = m_resp.json()["mandate_id"]
     assert m_resp.json()["status"] == "ACTIVE"
+    assert client.post(f"/v1/mandates/{mid}/api-key", headers=hdr2).status_code == 404
+    issued = client.post(f"/v1/mandates/{mid}/api-key", headers=hdr1)
+    assert issued.status_code == 201
+    agent_headers = {"X-API-Key": issued.json()["secret"]}
+    transfer = {"source_account_id": src, "destination_account_id": aws, "amount_minor": 500}
+    assert client.post(
+        "/v1/transfers",
+        headers={**agent_headers, "Idempotency-Key": "agent-scope-check"},
+        json=transfer,
+    ).status_code == 403
+    assert client.post(
+        "/v1/transfers",
+        headers={**agent_headers, "Idempotency-Key": "agent-scope-check"},
+        json={**transfer, "mandate_id": "another_mandate"},
+    ).status_code == 403
+    assert client.post(
+        "/v1/transfers",
+        headers={**agent_headers, "Idempotency-Key": "agent-scope-check"},
+        json={**transfer, "mandate_id": mid, "source_account_id": evil},
+    ).status_code == 403
+    assert client.post(
+        "/v1/fx-quotes", headers=agent_headers, json={"source_currency": "USD", "destination_currency": "EUR"}
+    ).status_code == 403
 
     # 1. Recipient NOT in allowlist -> 422, zero budget consumed
     r_evil = client.post(
@@ -304,7 +335,7 @@ def test_ai_agent_spending_mandates_lifecycle_allowlist_partial_hold_refund_revo
     # 3. Valid $15.00 transfer -> POSTED, spent_total_minor == 1_500
     r_ok = client.post(
         "/v1/transfers",
-        headers={**hdr1, "Idempotency-Key": "mnd-tr-ok1"},
+        headers={**agent_headers, "Idempotency-Key": "mnd-tr-ok1"},
         json={"source_account_id": src, "destination_account_id": aws, "amount_minor": 1_500, "currency": "USD", "mandate_id": mid},
     )
     assert r_ok.status_code == 200
@@ -348,6 +379,11 @@ def test_ai_agent_spending_mandates_lifecycle_allowlist_partial_hold_refund_revo
     rev = client.post(f"/v1/mandates/{mid}/revoke", headers=hdr1)
     assert rev.status_code == 200
     assert rev.json()["status"] == "REVOKED"
+    assert client.post(
+        "/v1/transfers",
+        headers={**agent_headers, "Idempotency-Key": "agent-revoked"},
+        json={**transfer, "mandate_id": mid},
+    ).status_code == 403
     client.put("/v1/saas/risk-policy", headers=hdr1, json={"allowlisted_owners_json": ["treasury_agent"]})
     r_after_rev = client.post(
         "/v1/transfers",
@@ -411,3 +447,119 @@ def test_ai_agent_mandate_20_concurrent_requests_exact_budget_zero_overspend(pg_
         rec = run_reconciliation(s)
         assert rec.passed is True
         assert rec.trial_balance_by_currency == {"USD": 0}
+
+
+def test_old_hold_refund_cannot_offset_recent_mandate_debit(pg_engine_and_factory, monkeypatch) -> None:
+    _, factory = pg_engine_and_factory
+    ledger = LedgerService()
+    past = datetime.now(UTC) - timedelta(hours=25)
+
+    class PastDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return past.astimezone(tz)
+
+    with session_scope(factory) as s:
+        sender, held = ledger.create_user_accounts(s, "mandate_sender", "USD")
+        recipient, _ = ledger.create_user_accounts(s, "mandate_recipient", "USD")
+        ledger.deposit(s, sender.id, 10_000, "USD")
+        mandate = ledger.create_mandate(
+            s,
+            agent_id="daily_limit_agent",
+            source_account_id=sender.id,
+            currency="USD",
+            max_per_tx_minor=1_000,
+            max_daily_minor=1_000,
+            max_total_minor=3_000,
+        )
+        with monkeypatch.context() as clock:
+            clock.setattr(models, "datetime", PastDatetime)
+            _, hold = ledger.place_hold(
+                s, sender.id, held.id, recipient.id, 900, "USD", charge_fee=False, mandate_id=mandate.id
+            )
+
+    with session_scope(factory) as s:
+        ledger.post_transfer(s, sender.id, recipient.id, 900, "USD", charge_fee=False, mandate_id=mandate.id)
+        ledger.release_hold(s, hold.id)
+
+    with pytest.raises(MandateViolationError, match="24h daily limit"), session_scope(factory) as s:
+        ledger.post_transfer(s, sender.id, recipient.id, 200, "USD", charge_fee=False, mandate_id=mandate.id)
+
+
+def test_merkle_checkpoint_excludes_earlier_entry_that_commits_late(pg_engine_and_factory) -> None:
+    _, factory = pg_engine_and_factory
+    ledger = LedgerService()
+    with session_scope(factory) as s:
+        senders = [ledger.create_user_accounts(s, f"proof_sender_{i}", "USD")[0] for i in range(2)]
+        recipients = [ledger.create_user_accounts(s, f"proof_recipient_{i}", "USD")[0] for i in range(2)]
+        for sender in senders:
+            ledger.deposit(s, sender.id, 10_000, "USD")
+
+    with session_scope(factory) as late_session:
+        late = ledger.post_transfer(
+            late_session, senders[0].id, recipients[0].id, 1_000, "USD", charge_fee=False
+        )
+        with session_scope(factory) as s:
+            early = ledger.post_transfer(s, senders[1].id, recipients[1].id, 1_000, "USD", charge_fee=False)
+            assert late.created_at < early.created_at
+        with session_scope(factory) as s:
+            checkpoint = create_merkle_checkpoint(s)
+
+    with session_scope(factory) as s:
+        assert build_merkle_inclusion_proof(s, early.id, checkpoint.id)["verified"]
+        with pytest.raises(LookupError, match="not included"):
+            build_merkle_inclusion_proof(s, late.id, checkpoint.id)
+        assert run_reconciliation(s).passed
+        new_checkpoint = create_merkle_checkpoint(s)
+        assert build_merkle_inclusion_proof(s, late.id)["checkpoint_id"] == new_checkpoint.id
+
+
+def test_policy_replay_uses_live_rule_priority_and_real_model_scores(pg_config, pg_engine_and_factory, monkeypatch):
+    pg_config.rules.hard_velocity_1m_limit = 1
+    app = create_app(pg_config)
+    client = TestClient(app)
+    ledger = app.state.ledger
+    monkeypatch.setattr(app.state.scorer, "score_for_replay", lambda profile, features: 0.03)
+
+    with session_scope(app.state.session_factory) as s:
+        vip, _ = ledger.create_user_accounts(s, "vip_treasury", "USD")
+        sender, _ = ledger.create_user_accounts(s, "regular_sender", "USD")
+        blocked, _ = ledger.create_user_accounts(s, "sanctioned_entity", "USD")
+        recipient, _ = ledger.create_user_accounts(s, "replay_recipient", "USD")
+        ledger.deposit(s, vip.id, 10_000, "USD")
+        s.add(
+            RiskAssessment(
+                id="ra_legacy_velocity",
+                model_profile="rules_engine",
+                model_version="rules_v1",
+                threshold_version="rules_v1",
+                risk_score=1.0,
+                decision="DECLINE",
+                latency_ms=0.1,
+                features_json={"tx_count_1m": 1.0},
+                triggered_rules_json=[{"rule_id": "HARD_VELOCITY_CEILING"}],
+            )
+        )
+
+    app.state.velocity.record_event(sender.id, recipient.id, 1_000, "seed-prior-transfer")
+    for source, expected in (
+        (vip, "VIP_ALLOWLIST_BYPASS"),
+        (sender, "HARD_VELOCITY_CEILING"),
+        (blocked, "OFAC_SANCTIONS_BLOCKLIST"),
+    ):
+        response = client.post(
+            "/v1/transfers",
+            headers={"Idempotency-Key": source.id},
+            json={"source_account_id": source.id, "destination_account_id": recipient.id, "amount_minor": 1_000},
+        )
+        assert response.status_code == 200
+        assert response.json()["risk"]["triggered_rules"][0]["rule_id"] == expected
+
+    replay = client.post(
+        "/v1/saas/risk-policy/simulate",
+        json={"t_low": 0.1, "t_high": 0.5, "hard_velocity_1m_limit": 5},
+    ).json()
+    assert replay["total_evaluated"] == 4
+    assert replay["total_unreplayable"] == 1
+    assert replay["transitions"] == {"DECLINE->APPROVE": 1}
+    assert replay["simulated_counts"] == {"APPROVE": 2, "HOLD": 0, "DECLINE": 1}

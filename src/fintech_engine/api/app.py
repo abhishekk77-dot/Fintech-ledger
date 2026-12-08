@@ -317,12 +317,19 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         try:
             with session_scope(session_factory, tenant_id=principal.rls_tenant_id) as s:
+                policy = control_plane.get_risk_policy(s, principal.rls_tenant_id)
+                default_velocity = policy.hard_velocity_1m_limit if policy else cfg.rules.hard_velocity_1m_limit
+                default_mule = (
+                    policy.mule_ring_unique_senders_1h_limit if policy else cfg.rules.mule_ring_unique_senders_1h_limit
+                )
                 return simulate_risk_policy(
                     s,
                     t_low=req.t_low,
                     t_high=req.t_high,
-                    hard_velocity_1m_limit=req.hard_velocity_1m_limit,
-                    mule_ring_unique_senders_1h_limit=req.mule_ring_unique_senders_1h_limit,
+                    hard_velocity_1m_limit=req.hard_velocity_1m_limit or default_velocity,
+                    mule_ring_unique_senders_1h_limit=req.mule_ring_unique_senders_1h_limit or default_mule,
+                    model_profile=cfg.fraud.ledger_model_name,
+                    tenant_id=principal.rls_tenant_id,
                     lookback_days=req.lookback_days,
                     limit=req.limit,
                     false_positive_friction_minor=(
@@ -625,15 +632,25 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
         req: TransferRequest,
         response: Response,
         idempotency_key: str = Header(..., alias="Idempotency-Key"),
-        principal: CallerPrincipal = Depends(auth.dependency("payments:write")),
+        principal: CallerPrincipal = Depends(
+            auth.dependency("payments:write", alternate_scope="payments:mandate")
+        ),
     ) -> TransferResponse | dict[str, Any]:
         assert_can_backdate(principal, req.effective_at)
         payload = req.model_dump(mode="json")
         tenant = principal.tenant_id
         ns = principal.rls_tenant_id
+        if principal.mandate_id is not None and req.mandate_id != principal.mandate_id:
+            raise HTTPException(status_code=403, detail="This API key requires its assigned mandate.")
 
         # Enforce BOLA ownership & load per-tenant risk policy inside RLS-scoped transaction
         with session_scope(session_factory, tenant_id=ns) as s:
+            if principal.mandate_id is not None:
+                mandate = s.get(SpendingMandate, principal.mandate_id)
+                if mandate is None or mandate.tenant_id != ns or mandate.source_account_id != req.source_account_id:
+                    raise HTTPException(status_code=403, detail="Source account is outside this API key's mandate.")
+                if mandate.status == "REVOKED":
+                    raise HTTPException(status_code=403, detail="This API key's mandate has been revoked.")
             src_acct = s.get(Account, req.source_account_id)
             dst_acct = s.get(Account, req.destination_account_id)
             if src_acct is None or dst_acct is None:
@@ -708,6 +725,7 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                 velocity=vel_snap,
             )
 
+            policy_context = None
             if rule_eval.action != "PASS_TO_ML":
                 rule_score = 1.0 if rule_eval.action == "DECLINE" else (0.6 if rule_eval.action == "HOLD" else 0.0)
                 risk = RiskDecision(
@@ -723,6 +741,14 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                     features=feats,
                     reason_codes=rule_eval.triggered_rules,
                 )
+                if any(
+                    rule["rule_id"] in ("HARD_VELOCITY_CEILING", "MULE_RING_FAN_IN")
+                    for rule in rule_eval.triggered_rules
+                ):
+                    policy_context = {
+                        "sender_allowlisted": active_rules.is_allowlisted(sender_owner),
+                        "model_score": scorer.score_for_replay(cfg.fraud.ledger_model_name, feats),
+                    }
             else:
                 risk = scorer.score(
                     profile_name=cfg.fraud.ledger_model_name,
@@ -827,6 +853,7 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                         features_json=risk.features,
                         reason_codes_json=risk.reason_codes,
                         triggered_rules_json=rule_eval.triggered_rules,
+                        policy_context_json=policy_context,
                     )
                 )
 
@@ -1102,6 +1129,40 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                 }
                 rows = [m for m in rows if m.source_account_id in owned_ids]
             return [_mandate_to_dict(m) for m in rows]
+
+    @app.post("/v1/mandates/{mandate_id}/api-key", status_code=201)
+    def issue_mandate_key_endpoint(
+        mandate_id: str,
+        principal: CallerPrincipal = Depends(auth.dependency("payments:write")),
+    ) -> dict[str, Any]:
+        if principal.org_id is None:
+            raise HTTPException(status_code=400, detail="Requires a DB-issued B2B tenant API key.")
+        with session_scope(session_factory, tenant_id=principal.rls_tenant_id) as s:
+            mandate = s.get(SpendingMandate, mandate_id)
+            if mandate is None or mandate.tenant_id != principal.rls_tenant_id:
+                raise HTTPException(status_code=404, detail="Spending mandate not found.")
+            source = s.get(Account, mandate.source_account_id)
+            if source is None:
+                raise HTTPException(status_code=404, detail="Mandate source account not found.")
+            assert_account_ownership(principal, source.owner_id)
+            expiry = mandate.expires_at
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=UTC)
+            if mandate.status != "ACTIVE" or expiry <= datetime.now(UTC):
+                raise HTTPException(status_code=409, detail="Spending mandate is inactive or expired.")
+            key, secret = control_plane.issue_mandate_key(
+                s, tenant_id=principal.org_id, mode=principal.mode, mandate_id=mandate.id, expires_at=expiry
+            )
+            record_audit_log(
+                s,
+                tenant_ns=principal.rls_tenant_id,
+                actor_key_id=principal.key_id,
+                action="mandate.api_key.issued",
+                resource_type="spending_mandate",
+                resource_id=mandate.id,
+                details={"key_id": key.id, "agent_id": mandate.agent_id},
+            )
+            return {"key_id": key.id, "prefix": key.key_prefix, "secret": secret, "mandate_id": mandate.id}
 
     @app.get("/v1/mandates/{mandate_id}")
     def get_mandate_endpoint(

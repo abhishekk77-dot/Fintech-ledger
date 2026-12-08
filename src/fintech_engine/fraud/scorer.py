@@ -209,6 +209,18 @@ class RiskScorer:
             reason_codes=[{"feature": "circuit_breaker", "reason": reason}],
         )
 
+    def score_for_replay(self, profile_name: str, features: dict[str, float]) -> float | None:
+        """Record a model probability for transactions that a mutable rule intercepted."""
+        profile = self.profiles.get(profile_name)
+        if profile is None or self.circuit_breaker_state == "OPEN":
+            return None
+        try:
+            score = profile.predict_calibrated_prob(profile._vectorize(features))
+        except Exception:
+            logger.exception("Replay scoring failed for profile %s", profile_name)
+            return None
+        return score if math.isfinite(score) else None
+
     def score(
         self,
         profile_name: str,

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import concurrent.futures
 
+from sqlalchemy import event
+
 from fintech_engine.db.models import Account
 from fintech_engine.db.session import session_scope
 from fintech_engine.ledger.reconcile import run_reconciliation
@@ -91,3 +93,30 @@ def test_20_concurrent_hold_captures_prevent_double_capture(pg_engine_and_factor
         dst_final = s.get(Account, dst_id)
         assert dst_final is not None and dst_final.balance_minor == 10_000
         assert run_reconciliation(s).passed is True
+
+
+def test_reconciliation_does_not_report_drift_for_concurrent_transfer(pg_engine_and_factory) -> None:
+    _, factory = pg_engine_and_factory
+    ledger = LedgerService()
+    with session_scope(factory) as s:
+        sender, _ = ledger.create_user_accounts(s, "audit_sender", "USD")
+        recipient, _ = ledger.create_user_accounts(s, "audit_recipient", "USD")
+        ledger.deposit(s, sender.id, 10_000, "USD")
+
+    committed = False
+
+    def post_after_balance_query(conn, cursor, statement, parameters, context, executemany):
+        nonlocal committed
+        if not committed and "GROUP BY ledger_lines.account_id" in statement:
+            with session_scope(factory) as writer:
+                ledger.post_transfer(writer, sender.id, recipient.id, 1_000, "USD", charge_fee=False)
+            committed = True
+
+    with session_scope(factory) as reader:
+        connection = reader.connection()
+        event.listen(connection, "after_cursor_execute", post_after_balance_query)
+        try:
+            assert run_reconciliation(reader).passed
+            assert committed
+        finally:
+            event.remove(connection, "after_cursor_execute", post_after_balance_query)

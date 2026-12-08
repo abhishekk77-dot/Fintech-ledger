@@ -174,6 +174,7 @@ class TenantControlPlane:
         owner_id: str = "*",
         scopes: list[str] | None = None,
         expires_at: datetime | None = None,
+        mandate_id: str | None = None,
     ) -> tuple[APIKeyRecord, str]:
         prefix = "fl_test_" if mode == "sandbox" else "fl_live_"
         raw_secret = prefix + secrets.token_urlsafe(24)
@@ -185,11 +186,24 @@ class TenantControlPlane:
             key_hash=sha256_key(raw_secret),
             owner_id=owner_id,
             scopes_json=list(scopes or FULL_TENANT_SCOPES),
+            mandate_id=mandate_id,
             expires_at=expires_at,
         )
         session.add(rec)
         session.flush()
         return rec, raw_secret
+
+    def issue_mandate_key(
+        self, session: Session, *, tenant_id: str, mode: str, mandate_id: str, expires_at: datetime
+    ) -> tuple[APIKeyRecord, str]:
+        return self._issue_key(
+            session,
+            tenant_id=tenant_id,
+            mode=mode,
+            scopes=["payments:mandate"],
+            expires_at=expires_at,
+            mandate_id=mandate_id,
+        )
 
     def create_tenant(
         self,
@@ -276,8 +290,14 @@ class TenantControlPlane:
             mode=old.mode,
             owner_id=old.owner_id,
             scopes=list(old.scopes_json),
+            expires_at=old.expires_at if old.mandate_id is not None else None,
+            mandate_id=old.mandate_id,
         )
-        old.expires_at = datetime.now(UTC) + timedelta(hours=max(1, grace_hours))
+        grace_end = datetime.now(UTC) + timedelta(hours=max(1, grace_hours))
+        if old.mandate_id is not None and old.expires_at is not None:
+            expiry = old.expires_at
+            grace_end = min(grace_end, expiry if expiry.tzinfo else expiry.replace(tzinfo=UTC))
+        old.expires_at = grace_end
         session.flush()
 
         record_audit_log(

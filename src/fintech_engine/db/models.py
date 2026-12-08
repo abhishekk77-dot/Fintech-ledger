@@ -64,6 +64,7 @@ class APIKeyRecord(Base):
     key_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     owner_id: Mapped[str] = mapped_column(String(64), nullable=False, default="*")
     scopes_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    mandate_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -239,6 +240,7 @@ class Hold(Base):
     amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
     captured_amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     fee_minor: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    fee_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN", index=True)
     mandate_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     resolution_entry_id: Mapped[str | None] = mapped_column(
@@ -310,6 +312,7 @@ class RiskAssessment(Base):
     features_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     reason_codes_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
     triggered_rules_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    policy_context_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     true_label: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
@@ -361,6 +364,7 @@ class LedgerCheckpoint(Base):
     entry_count: Mapped[int] = mapped_column(Integer, nullable=False)
     last_entry_id: Mapped[str] = mapped_column(String(64), ForeignKey("journal_entries.id"), nullable=False)
     merkle_root: Mapped[str] = mapped_column(String(64), nullable=False)
+    entry_ids_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
