@@ -25,8 +25,11 @@ jobs:
           --health-retries 5
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        run: |
+          git clone "https://github.com/${{ github.repository }}.git" .
+          git fetch origin "${{ github.sha }}" --depth=1 || true
+          git checkout "${{ github.sha }}"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v4
