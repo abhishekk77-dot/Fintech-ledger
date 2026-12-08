@@ -80,7 +80,9 @@ flowchart TD
 
 ## 4. Cryptographic Audit Trail & Transactional Outbox
 
-- **Entry Hash Chain + Merkle Checkpoints**: Every `JournalEntry` computes a canonical SHA-256 `entry_hash` over its ID, type, currency, and ordered legs. `POST /v1/reconcile/checkpoint` (and the background worker) seals batches into binary SHA-256 Merkle roots stored in `ledger_checkpoints`.
+- **Entry Hash Chain + Merkle Checkpoints + Inclusion Proofs**: Every `JournalEntry` computes a canonical SHA-256 `entry_hash` over its ID, type, currency, and ordered legs. `POST /v1/reconcile/checkpoint` (and the background worker) seals batches into binary SHA-256 Merkle roots stored in `ledger_checkpoints`, and `GET /v1/entries/{entry_id}/proof` returns an `O(log N)` inclusion proof verifiable completely offline via `verify_merkle_inclusion_proof()`.
+- **AI-Agent Scoped Spending Mandates**: `spending_mandates` (RLS-protected) enforces per-transaction, rolling 24h daily, lifetime total, expiry, and recipient-owner allowlist caps atomically under a strict deadlock-free lock hierarchy (`Hold -> SpendingMandate -> Accounts ASC`). Released or partially captured holds automatically refund unused budget back to the mandate.
+- **Counterfactual Risk Policy Simulator**: `POST /v1/saas/risk-policy/simulate` replays historical RLS-scoped `risk_assessments` against candidate `(t_low, t_high)` and rule thresholds to quantify exact decision transitions, fraud dollars prevented, and false-positive customer friction without mutating live state.
 - **Transactional Outbox + DLQ**: `OutboxEvent` rows are inserted inside the exact same ACID transaction as the `LedgerLine` writes. `OutboxRelayWorker` claims batches with `SELECT ... FOR UPDATE SKIP LOCKED`, signs payloads with each tenant's `whsec_*` HMAC-SHA256 secret, re-validates webhook URLs against SSRF at delivery time, dead-letters after `max_attempts`, and supports `POST /v1/saas/outbox/{event_id}/replay-dlq`.
 
 ---

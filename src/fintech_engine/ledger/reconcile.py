@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +28,125 @@ def compute_merkle_root(hashes: list[str]) -> str:
             next_level.append(hashlib.sha256(combined).hexdigest())
         level = next_level
     return level[0]
+
+
+def generate_merkle_proof(hashes: list[str], leaf_index: int) -> list[dict[str, str]]:
+    """Generate an O(log N) Merkle inclusion proof (ordered left/right sibling hashes) for leaf_index."""
+    if not hashes or leaf_index < 0 or leaf_index >= len(hashes):
+        raise ValueError(f"Invalid leaf_index={leaf_index} for tree of size {len(hashes)}.")
+    level = list(hashes)
+    idx = leaf_index
+    siblings: list[dict[str, str]] = []
+    while len(level) > 1:
+        if len(level) % 2 == 1:
+            level.append(level[-1])
+        if idx % 2 == 0:
+            siblings.append({"position": "right", "hash": level[idx + 1]})
+        else:
+            siblings.append({"position": "left", "hash": level[idx - 1]})
+        next_level: list[str] = []
+        for i in range(0, len(level), 2):
+            combined = f"{level[i]}:{level[i + 1]}".encode()
+            next_level.append(hashlib.sha256(combined).hexdigest())
+        level = next_level
+        idx //= 2
+    return siblings
+
+
+def verify_merkle_inclusion_proof(
+    entry_hash: str,
+    siblings: list[dict[str, str]],
+    expected_merkle_root: str,
+) -> bool:
+    """Standalone zero-DB cryptographic verifier: proves `entry_hash` is sealed in `expected_merkle_root`."""
+    current = entry_hash
+    for step in siblings:
+        pos = step.get("position")
+        sib = step.get("hash", "")
+        if pos == "left":
+            combined = f"{sib}:{current}".encode()
+        elif pos == "right":
+            combined = f"{current}:{sib}".encode()
+        else:
+            return False
+        current = hashlib.sha256(combined).hexdigest()
+    return hmac.compare_digest(current, expected_merkle_root)
+
+
+def build_merkle_inclusion_proof(
+    session: Session,
+    entry_id: str,
+    checkpoint_id: int | None = None,
+) -> dict[str, Any]:
+    """Build a verifiable Merkle inclusion receipt for a sealed JournalEntry in the current RLS namespace."""
+    entries = list(
+        session.execute(
+            select(JournalEntry).order_by(JournalEntry.created_at.asc(), JournalEntry.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    index_by_id = {e.id: idx for idx, e in enumerate(entries)}
+    if entry_id not in index_by_id:
+        raise LookupError(f"Journal entry '{entry_id}' not found.")
+
+    leaf_index = index_by_id[entry_id]
+    entry = entries[leaf_index]
+
+    if checkpoint_id is not None:
+        cp = session.get(LedgerCheckpoint, checkpoint_id)
+        if cp is None:
+            raise LookupError(f"Merkle checkpoint {checkpoint_id} not found.")
+        if cp.entry_count <= leaf_index:
+            raise LookupError(
+                f"Journal entry '{entry_id}' (index {leaf_index}) is not included in checkpoint {checkpoint_id} "
+                f"(covers {cp.entry_count} entries)."
+            )
+    else:
+        cp = session.execute(
+            select(LedgerCheckpoint)
+            .where(LedgerCheckpoint.entry_count > leaf_index)
+            .order_by(LedgerCheckpoint.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if cp is None:
+            raise LookupError(
+                f"Journal entry '{entry_id}' has not yet been sealed into a Merkle checkpoint."
+            )
+
+    if len(entries) < cp.entry_count or entries[cp.entry_count - 1].id != cp.last_entry_id:
+        raise ValueError(f"Checkpoint {cp.id} prefix mismatch — ledger history may have been tampered with.")
+
+    prefix_hashes = [e.entry_hash for e in entries[: cp.entry_count]]
+    siblings = generate_merkle_proof(prefix_hashes, leaf_index)
+
+    # Also independently verify entry_hash against its immutable ledger_lines
+    lines = list(
+        session.execute(select(LedgerLine).where(LedgerLine.journal_entry_id == entry.id)).scalars().all()
+    )
+    expected_entry_hash = compute_entry_hash(
+        entry.id,
+        entry.entry_type,
+        entry.currency,
+        [(ln.account_id, ln.currency, ln.signed_amount_minor) for ln in lines],
+    )
+    entry_hash_valid = hmac.compare_digest(entry.entry_hash, expected_entry_hash)
+    merkle_valid = verify_merkle_inclusion_proof(entry.entry_hash, siblings, cp.merkle_root)
+
+    return {
+        "entry_id": entry.id,
+        "entry_type": entry.entry_type,
+        "currency": entry.currency,
+        "entry_hash": entry.entry_hash,
+        "entry_hash_valid": entry_hash_valid,
+        "checkpoint_id": cp.id,
+        "checkpoint_entry_count": cp.entry_count,
+        "leaf_index": leaf_index,
+        "merkle_root": cp.merkle_root,
+        "siblings": siblings,
+        "verified": bool(entry_hash_valid and merkle_valid),
+        "algorithm": "SHA-256(left:right)",
+    }
 
 
 def create_merkle_checkpoint(session: Session, tenant_id: str = "default") -> LedgerCheckpoint | None:

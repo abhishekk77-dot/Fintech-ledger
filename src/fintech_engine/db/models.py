@@ -179,6 +179,7 @@ class JournalEntry(Base):
     parent_entry_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("journal_entries.id"), nullable=True
     )
+    mandate_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     entry_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
@@ -239,6 +240,7 @@ class Hold(Base):
     captured_amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     fee_minor: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN", index=True)
+    mandate_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     resolution_entry_id: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("journal_entries.id"), nullable=True
     )
@@ -362,6 +364,39 @@ class LedgerCheckpoint(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class SpendingMandate(Base):
+    """Scoped AI-agent / programmatic spending budget enforced atomically inside FOR UPDATE locks (RLS-isolated)."""
+
+    __tablename__ = "spending_mandates"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(96), nullable=False, default="default", index=True)
+    agent_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    source_account_id: Mapped[str] = mapped_column(String(128), ForeignKey("accounts.id"), nullable=False, index=True)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="USD")
+    max_per_tx_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    max_daily_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    max_total_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    spent_total_minor: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    allowed_recipient_owners_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="ACTIVE", index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    __table_args__ = (
+        CheckConstraint("length(currency) = 3", name="ck_mandates_currency_iso3"),
+        CheckConstraint("max_per_tx_minor > 0", name="ck_mandates_pos_per_tx"),
+        CheckConstraint("max_daily_minor >= max_per_tx_minor", name="ck_mandates_daily_ge_per_tx"),
+        CheckConstraint("max_total_minor >= max_daily_minor", name="ck_mandates_total_ge_daily"),
+        CheckConstraint(
+            "spent_total_minor >= 0 AND spent_total_minor <= max_total_minor",
+            name="ck_mandates_valid_spent",
+        ),
+        CheckConstraint("status IN ('ACTIVE', 'REVOKED', 'EXHAUSTED')", name="ck_mandates_valid_status"),
+    )
+
+
 RLS_TABLES: tuple[str, ...] = (
     "accounts",
     "journal_entries",
@@ -372,6 +407,7 @@ RLS_TABLES: tuple[str, ...] = (
     "outbox_events",
     "disputes",
     "ledger_checkpoints",
+    "spending_mandates",
     "webhook_endpoints",
     "audit_logs",
     "usage_events",

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from fastapi.testclient import TestClient
 
 from fintech_engine.api.app import create_app
+from fintech_engine.api.schemas import TransferRequest
 from fintech_engine.db.models import IdempotencyKey
 from fintech_engine.db.session import session_scope
 from fintech_engine.ledger.idempotency import compute_request_hash
@@ -58,7 +59,7 @@ def test_idempotent_replay_payload_mismatch_and_stale_lock_recovery(pg_config, p
     assert r3.status_code == 422
 
     # 4. Active IN_PROGRESS lock -> 409 Conflict with Retry-After
-    payload_active = {**transfer_payload, "amount_minor": 2_500, "effective_at": None}
+    payload_active = TransferRequest(**{**transfer_payload, "amount_minor": 2_500}).model_dump(mode="json")
     with session_scope(app.state.session_factory) as s:
         s.add(
             IdempotencyKey(
@@ -75,7 +76,7 @@ def test_idempotent_replay_payload_mismatch_and_stale_lock_recovery(pg_config, p
     assert r4.headers.get("Retry-After") == "1"
 
     # 5. Stale/expired IN_PROGRESS lock (simulating crashed worker) -> reclaimed cleanly!
-    payload_stale = {**transfer_payload, "amount_minor": 3_000, "effective_at": None}
+    payload_stale = TransferRequest(**{**transfer_payload, "amount_minor": 3_000}).model_dump(mode="json")
     with session_scope(app.state.session_factory) as s:
         s.add(
             IdempotencyKey(

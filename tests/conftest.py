@@ -45,7 +45,7 @@ def pg_engine_and_factory(pg_config: EngineConfig):
             conn.execute(
                 text(
                     "TRUNCATE TABLE usage_events, audit_logs, webhook_endpoints, tenant_risk_policies, "
-                    "api_keys, tenants, ledger_checkpoints, fx_quotes, disputes, outbox_events, "
+                    "api_keys, tenants, spending_mandates, ledger_checkpoints, fx_quotes, disputes, outbox_events, "
                     "risk_assessments, holds, ledger_lines, journal_entries, idempotency_keys, accounts "
                     "RESTART IDENTITY CASCADE;"
                 )

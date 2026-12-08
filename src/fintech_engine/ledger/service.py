@@ -22,6 +22,7 @@ from fintech_engine.db.models import (
     LedgerLine,
     OutboxEvent,
     RiskAssessment,
+    SpendingMandate,
 )
 
 
@@ -43,6 +44,10 @@ class DailyLimitExceededError(LedgerError):
 
 class HoldStateError(LedgerError):
     """Raised when attempting to capture/release a non-existent or already-resolved hold."""
+
+
+class MandateViolationError(LedgerError):
+    """Raised when an AI-agent transfer violates a SpendingMandate's budget, recipient, expiry, or status."""
 
 
 @dataclass(frozen=True)
@@ -262,6 +267,153 @@ class LedgerService:
             raise AccountStateError(f"Accounts not found: {missing}")
         return by_id
 
+    def create_mandate(
+        self,
+        session: Session,
+        *,
+        agent_id: str,
+        source_account_id: str,
+        currency: str,
+        max_per_tx_minor: int,
+        max_daily_minor: int,
+        max_total_minor: int,
+        allowed_recipient_owners: list[str] | None = None,
+        expires_in_hours: int = 24,
+        tenant_id: str = "default",
+    ) -> SpendingMandate:
+        """Create a scoped AI-agent spending mandate bound to a source account."""
+        acct = session.get(Account, source_account_id)
+        if acct is None or acct.status != "ACTIVE":
+            raise AccountStateError(f"Source account '{source_account_id}' not found or not ACTIVE.")
+        ccy = currency.upper()
+        if acct.currency.upper() != ccy:
+            raise AccountStateError(
+                f"Mandate currency '{ccy}' does not match source account currency '{acct.currency}'."
+            )
+        if not (0 < max_per_tx_minor <= max_daily_minor <= max_total_minor):
+            raise MandateViolationError(
+                "Invalid mandate caps: require 0 < max_per_tx_minor <= max_daily_minor <= max_total_minor."
+            )
+        mandate = SpendingMandate(
+            id=f"mnd_{uuid.uuid4().hex[:20]}",
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            source_account_id=source_account_id,
+            currency=ccy,
+            max_per_tx_minor=int(max_per_tx_minor),
+            max_daily_minor=int(max_daily_minor),
+            max_total_minor=int(max_total_minor),
+            spent_total_minor=0,
+            allowed_recipient_owners_json=list(allowed_recipient_owners or []),
+            status="ACTIVE",
+            expires_at=datetime.now(UTC) + timedelta(hours=max(1, int(expires_in_hours))),
+        )
+        session.add(mandate)
+        session.flush()
+        return mandate
+
+    def _lock_mandate(self, session: Session, mandate_id: str) -> SpendingMandate:
+        q = (
+            select(SpendingMandate)
+            .where(SpendingMandate.id == mandate_id)
+            .execution_options(populate_existing=True)
+        )
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            q = q.with_for_update()
+        mandate = session.execute(q).scalar_one_or_none()
+        if mandate is None:
+            raise MandateViolationError(f"Spending mandate '{mandate_id}' not found.")
+        return mandate
+
+    def revoke_mandate(self, session: Session, mandate_id: str) -> SpendingMandate:
+        mandate = self._lock_mandate(session, mandate_id)
+        mandate.status = "REVOKED"
+        mandate.revoked_at = datetime.now(UTC)
+        session.flush()
+        return mandate
+
+    def _lock_and_consume_mandate(
+        self,
+        session: Session,
+        *,
+        mandate_id: str,
+        source_account_id: str,
+        destination_account_id: str,
+        currency: str,
+        amount_minor: int,
+    ) -> SpendingMandate:
+        """Atomically validate & reserve mandate budget under FOR UPDATE (lock order: Mandate -> Accounts)."""
+        mandate = self._lock_mandate(session, mandate_id)
+        now = datetime.now(UTC)
+        if mandate.status != "ACTIVE":
+            raise MandateViolationError(f"Spending mandate '{mandate_id}' is {mandate.status}, not ACTIVE.")
+        exp = mandate.expires_at if mandate.expires_at.tzinfo else mandate.expires_at.replace(tzinfo=UTC)
+        if exp <= now:
+            raise MandateViolationError(f"Spending mandate '{mandate_id}' expired at {exp.isoformat()}.")
+        if mandate.source_account_id != source_account_id:
+            raise MandateViolationError(
+                f"Mandate '{mandate_id}' is bound to account '{mandate.source_account_id}', not '{source_account_id}'."
+            )
+        if mandate.currency.upper() != currency.upper():
+            raise MandateViolationError(
+                f"Mandate '{mandate_id}' currency is {mandate.currency}, got {currency.upper()}."
+            )
+        if mandate.allowed_recipient_owners_json:
+            dest_acct = session.get(Account, destination_account_id)
+            if dest_acct is None or dest_acct.owner_id not in mandate.allowed_recipient_owners_json:
+                raise MandateViolationError(
+                    f"Destination owner '{dest_acct.owner_id if dest_acct else 'unknown'}' "
+                    f"is not in mandate '{mandate_id}' recipient allowlist."
+                )
+        if amount_minor > mandate.max_per_tx_minor:
+            raise MandateViolationError(
+                f"Amount {amount_minor} exceeds mandate per-tx limit ({mandate.max_per_tx_minor})."
+            )
+        if mandate.spent_total_minor + amount_minor > mandate.max_total_minor:
+            raise MandateViolationError(
+                f"Mandate '{mandate_id}' total budget exceeded "
+                f"({mandate.spent_total_minor + amount_minor} > {mandate.max_total_minor})."
+            )
+
+        # Linearizable 24h net mandate spend (debits minus any released hold refunds on this mandate)
+        since = now - timedelta(hours=24)
+        stmt = (
+            select(func.coalesce(func.sum(-LedgerLine.signed_amount_minor), 0))
+            .join(JournalEntry, JournalEntry.id == LedgerLine.journal_entry_id)
+            .where(
+                JournalEntry.mandate_id == mandate.id,
+                LedgerLine.account_id == mandate.source_account_id,
+                LedgerLine.created_at >= since,
+            )
+        )
+        spent_24h = max(0, int(session.execute(stmt).scalar_one()))
+        if spent_24h + amount_minor > mandate.max_daily_minor:
+            raise MandateViolationError(
+                f"Mandate '{mandate_id}' 24h daily limit exceeded "
+                f"({spent_24h + amount_minor} > {mandate.max_daily_minor})."
+            )
+
+        mandate.spent_total_minor += amount_minor
+        if mandate.spent_total_minor >= mandate.max_total_minor:
+            mandate.status = "EXHAUSTED"
+        session.flush()
+        return mandate
+
+    def _refund_mandate_spend(self, session: Session, mandate_id: str, refund_minor: int) -> None:
+        """Credit back unreleased/expired hold amount to a mandate (called BEFORE locking Accounts)."""
+        if refund_minor <= 0:
+            return
+        mandate = self._lock_mandate(session, mandate_id)
+        mandate.spent_total_minor = max(0, mandate.spent_total_minor - int(refund_minor))
+        if (
+            mandate.status == "EXHAUSTED"
+            and mandate.revoked_at is None
+            and mandate.spent_total_minor < mandate.max_total_minor
+        ):
+            mandate.status = "ACTIVE"
+        session.flush()
+
     def _check_daily_outbound_limit(
         self,
         session: Session,
@@ -298,6 +450,7 @@ class LedgerService:
         entry_id: str | None = None,
         idempotency_key: str | None = None,
         parent_entry_id: str | None = None,
+        mandate_id: str | None = None,
         description: str = "",
         metadata: dict[str, Any] | None = None,
         effective_at: datetime | None = None,
@@ -378,6 +531,7 @@ class LedgerService:
             status="POSTED",
             currency=ccy,
             parent_entry_id=parent_entry_id,
+            mandate_id=mandate_id,
             description=description,
             metadata_json=metadata or {},
             entry_hash=entry_hash,
@@ -474,6 +628,7 @@ class LedgerService:
         charge_fee: bool = True,
         fee_bps_override: int | None = None,
         daily_limit_override: int | None = None,
+        mandate_id: str | None = None,
         idempotency_key: str | None = None,
         effective_at: datetime | None = None,
         description: str = "Transfer",
@@ -486,6 +641,15 @@ class LedgerService:
             raise LedgerError("Transfer amount must be positive.")
 
         ccy = (currency or self.config.default_currency).upper()
+        if mandate_id is not None:
+            self._lock_and_consume_mandate(
+                session,
+                mandate_id=mandate_id,
+                source_account_id=source_account_id,
+                destination_account_id=destination_account_id,
+                currency=ccy,
+                amount_minor=amount_minor,
+            )
         eid = f"je_{uuid.uuid4().hex}"
         fee_minor = self.compute_fee_minor(amount_minor, charge_fee=charge_fee, fee_bps_override=fee_bps_override)
         net_to_dest = amount_minor - fee_minor
@@ -505,6 +669,7 @@ class LedgerService:
             entry_type="TRANSFER",
             currency=ccy,
             idempotency_key=idempotency_key,
+            mandate_id=mandate_id,
             effective_at=effective_at,
             description=description,
             metadata={**(metadata or {}), "fee_minor": fee_minor, "gross_amount_minor": amount_minor},
@@ -524,6 +689,7 @@ class LedgerService:
         destination_currency: str,
         fx_rate: str | Decimal,
         daily_limit_override: int | None = None,
+        mandate_id: str | None = None,
         idempotency_key: str | None = None,
         effective_at: datetime | None = None,
         description: str = "Multi-currency FX transfer",
@@ -546,6 +712,16 @@ class LedgerService:
         if dest_amount_minor <= 0:
             raise LedgerError("Converted destination amount rounds to zero minor units.")
 
+        if mandate_id is not None:
+            self._lock_and_consume_mandate(
+                session,
+                mandate_id=mandate_id,
+                source_account_id=source_account_id,
+                destination_account_id=destination_account_id,
+                currency=src_ccy,
+                amount_minor=source_amount_minor,
+            )
+
         self.bootstrap_system_accounts(session, src_ccy, tenant_id=tenant_id)
         self.bootstrap_system_accounts(session, dst_ccy, tenant_id=tenant_id)
         fx_src_id = make_system_account_id("fx", src_ccy, tenant_id)
@@ -556,6 +732,7 @@ class LedgerService:
             entry_type="FX_TRANSFER",
             currency=src_ccy,
             idempotency_key=idempotency_key,
+            mandate_id=mandate_id,
             effective_at=effective_at,
             description=description,
             tenant_id=tenant_id,
@@ -589,6 +766,7 @@ class LedgerService:
         charge_fee: bool = True,
         fee_bps_override: int | None = None,
         daily_limit_override: int | None = None,
+        mandate_id: str | None = None,
         idempotency_key: str | None = None,
         expires_at: datetime | None = None,
         effective_at: datetime | None = None,
@@ -599,6 +777,15 @@ class LedgerService:
         if amount_minor <= 0:
             raise LedgerError("Hold amount must be positive.")
         ccy = (currency or self.config.default_currency).upper()
+        if mandate_id is not None:
+            self._lock_and_consume_mandate(
+                session,
+                mandate_id=mandate_id,
+                source_account_id=source_account_id,
+                destination_account_id=destination_account_id,
+                currency=ccy,
+                amount_minor=amount_minor,
+            )
         fee_minor = self.compute_fee_minor(amount_minor, charge_fee=charge_fee, fee_bps_override=fee_bps_override)
         exp_ts = expires_at or (datetime.now(UTC) + timedelta(hours=self.config.default_hold_ttl_hours))
         if exp_ts.tzinfo is None:
@@ -609,6 +796,7 @@ class LedgerService:
             entry_type="HOLD_PLACE",
             currency=ccy,
             idempotency_key=idempotency_key,
+            mandate_id=mandate_id,
             effective_at=effective_at,
             description=description,
             tenant_id=tenant_id,
@@ -632,6 +820,7 @@ class LedgerService:
             captured_amount_minor=0,
             fee_minor=fee_minor,
             status="OPEN",
+            mandate_id=mandate_id,
             expires_at=exp_ts,
         )
         session.add(hold)
@@ -667,6 +856,8 @@ class LedgerService:
             )
 
         remainder = hold.amount_minor - cap_amt
+        if remainder > 0 and hold.mandate_id is not None:
+            self._refund_mandate_spend(session, hold.mandate_id, remainder)
         # Scale fee proportionally to the actually captured amount
         charge_fee = hold.fee_minor > 0
         eff_fee = self.compute_fee_minor(cap_amt, charge_fee=charge_fee)
@@ -691,6 +882,7 @@ class LedgerService:
             currency=hold.currency,
             idempotency_key=idempotency_key,
             parent_entry_id=hold.hold_entry_id,
+            mandate_id=hold.mandate_id,
             description=description,
             tenant_id=hold.tenant_id,
             metadata={
@@ -723,12 +915,15 @@ class LedgerService:
         description: str = "Hold released back to sender",
     ) -> tuple[JournalEntry, Hold]:
         hold = self._lock_open_hold(session, hold_id)
+        if hold.mandate_id is not None:
+            self._refund_mandate_spend(session, hold.mandate_id, hold.amount_minor)
         entry = self.post_journal_entry(
             session=session,
             entry_type="HOLD_RELEASE",
             currency=hold.currency,
             idempotency_key=idempotency_key,
             parent_entry_id=hold.hold_entry_id,
+            mandate_id=hold.mandate_id,
             description=description,
             tenant_id=hold.tenant_id,
             metadata={"hold_id": hold.id, "confirmed_fraud": confirmed_fraud},
@@ -769,11 +964,14 @@ class LedgerService:
         expired_holds = list(session.execute(q).scalars().all())
         expired_ids: list[str] = []
         for hold in expired_holds:
+            if hold.mandate_id is not None:
+                self._refund_mandate_spend(session, hold.mandate_id, hold.amount_minor)
             entry = self.post_journal_entry(
                 session=session,
                 entry_type="HOLD_EXPIRE",
                 currency=hold.currency,
                 parent_entry_id=hold.hold_entry_id,
+                mandate_id=hold.mandate_id,
                 description="Authorization hold expired automatically",
                 tenant_id=hold.tenant_id,
                 metadata={"hold_id": hold.id, "expired_at": ts.isoformat()},

@@ -56,6 +56,7 @@ class TransferRequest(BaseModel):
     currency: str = Field(default="USD", min_length=3, max_length=3)
     channel: str = Field(default="web", description="ach | internal | card_present | web | mobile_api | wire")
     charge_fee: bool = True
+    mandate_id: str | None = Field(default=None, min_length=4, max_length=64)
     effective_at: datetime | None = None
     description: str = "Payment transfer"
 
@@ -77,6 +78,7 @@ class FXTransferRequest(BaseModel):
     source_currency: str = Field(..., min_length=3, max_length=3)
     destination_currency: str = Field(..., min_length=3, max_length=3)
     quote_id: str = Field(..., min_length=4, max_length=64)
+    mandate_id: str | None = Field(default=None, min_length=4, max_length=64)
     effective_at: datetime | None = None
     description: str = "Cross-currency FX transfer"
 
@@ -169,3 +171,28 @@ class RegisterWebhookRequest(BaseModel):
 
     url: str = Field(..., min_length=8, max_length=512)
     subscribed_events: list[str] = Field(default_factory=lambda: ["*"])
+
+
+class SimulateRiskPolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    t_low: float = Field(..., gt=0.0, lt=1.0)
+    t_high: float = Field(..., gt=0.0, lt=1.0)
+    hard_velocity_1m_limit: int | None = Field(default=None, ge=1, le=1000)
+    mule_ring_unique_senders_1h_limit: int | None = Field(default=None, ge=1, le=1000)
+    lookback_days: int = Field(default=30, ge=1, le=365)
+    limit: int = Field(default=5000, ge=1, le=50000)
+    false_positive_friction_minor: int | None = Field(default=None, ge=0)
+
+
+class CreateMandateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str = Field(..., min_length=2, max_length=128)
+    source_account_id: str = Field(..., min_length=4, max_length=128)
+    currency: str = Field(default="USD", min_length=3, max_length=3)
+    max_per_tx_minor: StrictInt = Field(..., gt=0)
+    max_daily_minor: StrictInt = Field(..., gt=0)
+    max_total_minor: StrictInt = Field(..., gt=0)
+    allowed_recipient_owners: list[str] = Field(default_factory=list)
+    expires_in_hours: int = Field(default=24, ge=1, le=8760)

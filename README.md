@@ -49,7 +49,7 @@ Measured directly against real PostgreSQL (`uv run fintech-engine benchmark` and
 | **Flagged + Lazy TreeSHAP** | `HOLD`/`DECLINE` latency incl. C++ TreeSHAP | **`1.63 ms` p50 / `2.27 ms` p99** |
 | **Fraud Model (`ledger_v1`)** | Chronological holdout PR-AUC / Dollar Recall @ 1% FPR | **`0.9026` PR-AUC / `99.0%` Dollar Recall** |
 | **Card Model (`card_v1`)** | Chronological holdout PR-AUC / Dollar Recall @ 1% FPR | **`0.9054` PR-AUC / `100.0%` Dollar Recall** |
-| **Automated Test Suite** | Real-PostgreSQL integration, race, RLS & red-team tests | **`33 / 33` passing** |
+| **Automated Test Suite** | Real-PostgreSQL integration, race, RLS & red-team tests | **`37 / 37` passing** |
 
 ---
 
@@ -148,14 +148,17 @@ Risk ops can then partially capture (`POST /v1/holds/{hold_id}/capture`) or rele
 | | `POST /v1/saas/api-keys/rotate` | Zero-downtime dual-key rotation with configurable grace period |
 | | `POST /v1/saas/api-keys/{key_id}/revoke` | Instant API key revocation |
 | | `GET / PUT /v1/saas/risk-policy` | Self-serve Shadow Mode, `(t_low, t_high)`, fees, daily limits, blocklists |
+| | `POST /v1/saas/risk-policy/simulate` | **Counterfactual "What-If" simulator**: replay historical traffic to quantify fraud savings vs friction |
 | | `POST / GET /v1/saas/webhooks` | Register HTTPS-only SSRF-guarded webhook with per-tenant `whsec_*` HMAC |
 | | `GET /v1/saas/usage` & `/v1/saas/audit-logs` | Billing usage metering & immutable SIEM audit trail |
-| **Core Ledger** | `POST /v1/accounts`, `GET /v1/accounts/{id}` | Create available+held accounts; query live or bitemporal `?as_of=` balance |
+| **Core Ledger & Mandates** | `POST /v1/accounts`, `GET /v1/accounts/{id}` | Create available+held accounts; query live or bitemporal `?as_of=` balance |
 | | `POST /v1/deposits` | Fund an account from `SYSTEM:FUNDING` (`treasury:funding` scope) |
-| | `POST /v1/transfers` | Fraud-scored, idempotent transfer with sharded platform fees |
+| | `POST /v1/transfers` | Fraud-scored, idempotent transfer with sharded platform fees & optional `mandate_id` |
+| | `POST / GET /v1/mandates`, `POST .../revoke` | **AI-Agent Scoped Spending Mandates**: per-tx, 24h daily, total & recipient caps locked `FOR UPDATE` |
 | | `POST /v1/fx-quotes`, `POST /v1/fx-transfers` | Server-authoritative single-use FX quote & 4-leg `ROUND_HALF_EVEN` settlement |
-| **Risk Ops & Audit** | `POST /v1/holds/{id}/capture` & `/release` | Full/partial hold capture or release (`FOR UPDATE` protected) |
+| **Risk Ops & Audit** | `POST /v1/holds/{id}/capture` & `/release` | Full/partial hold capture or release (`FOR UPDATE` protected; auto-refunds mandate budget) |
 | | `POST /v1/entries/{id}/chargeback` | Double-refund-guarded chargeback with insolvent-merchant loss absorption |
+| | `GET /v1/entries/{id}/proof` | **Verifiable Merkle Inclusion Proof**: `O(log N)` SHA-256 receipt verifiable completely offline |
 | | `POST /v1/score/card` | Standalone Kaggle-schema (`Time`, `Amount`, `V1..V28`) card fraud scorer |
 | | `GET /v1/reconcile`, `POST /v1/reconcile/checkpoint` | 5-invariant ledger audit & cryptographic Merkle root checkpoint |
 | | `GET /v1/drift`, `/health/live`, `/health/ready`, `/metrics` | PSI feature drift monitor, Kubernetes probes, and `O(1)` Prometheus metrics |
@@ -166,7 +169,7 @@ Risk ops can then partially capture (`POST /v1/holds/{hold_id}/capture`) or rele
 
 | Control | Implementation |
 | :--- | :--- |
-| **Multi-Tenant Isolation** | PostgreSQL `FORCE ROW LEVEL SECURITY` on all 12 domain tables (`SET LOCAL app.current_tenant_id`) |
+| **Multi-Tenant Isolation** | PostgreSQL `FORCE ROW LEVEL SECURITY` on all 13 domain tables (`SET LOCAL app.current_tenant_id`) |
 | **Privilege Boundaries** | `platform:admin` for tenant onboarding, `treasury:funding` for deposits, `platform:backdate` for custom `effective_at`, BOLA ownership checks on user accounts |
 | **Zero-Pickle ML Supply Chain** | Native ONNX + LightGBM text boosters (`.lgbm.txt`) verified via SHA-256 checksums before load (`ModelIntegrityError` on tamper) |
 | **Webhook SSRF Guard** | Blocks non-HTTPS, embedded credentials, single-label internal hostnames, loopback, RFC1918 private, IPv6 ULA, DNS-resolved private IPs, and cloud metadata (`169.254.169.254`) at registration **and** delivery |
@@ -189,7 +192,7 @@ fintech-ledger-risk/
 ├── app/dashboard.py    # Streamlit Operations, Hold Review, Reconciliation & Drift Dashboard
 ├── examples/           # Runnable 60-second end-to-end B2B SaaS walkthrough (`quickstart.py`)
 ├── migrations/         # Alembic PostgreSQL migrations
-├── tests/              # 33 real-PostgreSQL tests (RLS, 100-worker races, red-team AppSec, ML SLA)
+├── tests/              # 37 real-PostgreSQL tests (RLS, 100-worker races, mandates, Merkle proofs, red-team)
 ├── docs/               # Deep-dive architecture & threat model (`ARCHITECTURE.md`)
 ├── configs/            # Typed YAML defaults (`default.yaml`)
 ├── data/models/        # Pre-trained zero-pickle ONNX & LightGBM artifacts + SHA-256 metadata

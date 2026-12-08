@@ -23,6 +23,7 @@ from fintech_engine.api.schemas import (
     ChargebackRequest,
     CreateAccountRequest,
     CreateFXQuoteRequest,
+    CreateMandateRequest,
     CreateTenantRequest,
     CreateUserAccountsResponse,
     DepositRequest,
@@ -32,12 +33,20 @@ from fintech_engine.api.schemas import (
     RegisterWebhookRequest,
     RiskSummaryResponse,
     RotateAPIKeyRequest,
+    SimulateRiskPolicyRequest,
     TransferRequest,
     TransferResponse,
     UpdateRiskPolicyRequest,
 )
 from fintech_engine.config import EngineConfig, RulesConfig, load_config
-from fintech_engine.db.models import Account, AuditLog, Hold, RiskAssessment, WebhookEndpoint
+from fintech_engine.db.models import (
+    Account,
+    AuditLog,
+    Hold,
+    RiskAssessment,
+    SpendingMandate,
+    WebhookEndpoint,
+)
 from fintech_engine.db.session import create_db_engine, create_session_factory, session_scope
 from fintech_engine.fraud.drift import evaluate_drift_report
 from fintech_engine.fraud.features import build_card_feature_vector, build_ledger_feature_vector
@@ -54,7 +63,11 @@ from fintech_engine.ledger.idempotency import (
     scoped_journal_idem_key,
 )
 from fintech_engine.ledger.outbox import OutboxRelayWorker
-from fintech_engine.ledger.reconcile import create_merkle_checkpoint, run_reconciliation
+from fintech_engine.ledger.reconcile import (
+    build_merkle_inclusion_proof,
+    create_merkle_checkpoint,
+    run_reconciliation,
+)
 from fintech_engine.ledger.service import (
     AccountStateError,
     DailyLimitExceededError,
@@ -62,9 +75,11 @@ from fintech_engine.ledger.service import (
     InsufficientFundsError,
     LedgerError,
     LedgerService,
+    MandateViolationError,
     user_held_code,
 )
-from fintech_engine.saas.control_plane import TenantControlPlane, record_usage
+from fintech_engine.saas.control_plane import TenantControlPlane, record_audit_log, record_usage
+from fintech_engine.saas.simulator import simulate_risk_policy
 
 
 def _acct_to_schema(a: Account) -> AccountResponse:
@@ -292,6 +307,30 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                     "fee_bps": pol.fee_bps,
                     "daily_outbound_limit_minor": pol.daily_outbound_limit_minor,
                 }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/saas/risk-policy/simulate")
+    def simulate_risk_policy_endpoint(
+        req: SimulateRiskPolicyRequest,
+        principal: CallerPrincipal = Depends(auth.dependency("risk_ops:review")),
+    ) -> dict[str, Any]:
+        try:
+            with session_scope(session_factory, tenant_id=principal.rls_tenant_id) as s:
+                return simulate_risk_policy(
+                    s,
+                    t_low=req.t_low,
+                    t_high=req.t_high,
+                    hard_velocity_1m_limit=req.hard_velocity_1m_limit,
+                    mule_ring_unique_senders_1h_limit=req.mule_ring_unique_senders_1h_limit,
+                    lookback_days=req.lookback_days,
+                    limit=req.limit,
+                    false_positive_friction_minor=(
+                        req.false_positive_friction_minor
+                        if req.false_positive_friction_minor is not None
+                        else cfg.fraud.false_positive_friction_minor
+                    ),
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -551,6 +590,7 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                     destination_currency=req.destination_currency,
                     fx_rate=quote.rate_str,
                     daily_limit_override=(fx_policy.daily_outbound_limit_minor if fx_policy is not None else None),
+                    mandate_id=req.mandate_id,
                     idempotency_key=scoped_k,
                     effective_at=req.effective_at,
                     description=req.description,
@@ -719,6 +759,7 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                         charge_fee=req.charge_fee,
                         fee_bps_override=fee_bps_override,
                         daily_limit_override=daily_limit_override,
+                        mandate_id=req.mandate_id,
                         idempotency_key=scoped_key,
                         effective_at=req.effective_at,
                         description=req.description,
@@ -728,6 +769,7 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                             "risk_decision": logged_decision,
                             "shadow_mode": is_shadow,
                             "actor_key_id": principal.key_id,
+                            **({"mandate_id": req.mandate_id} if req.mandate_id else {}),
                         },
                     )
                     entry_id = entry.id
@@ -749,6 +791,7 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                         charge_fee=req.charge_fee,
                         fee_bps_override=fee_bps_override,
                         daily_limit_override=daily_limit_override,
+                        mandate_id=req.mandate_id,
                         idempotency_key=scoped_key,
                         effective_at=req.effective_at,
                         description=f"Held by risk engine ({logged_decision})",
@@ -757,6 +800,7 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                             "risk_score": risk.risk_score,
                             "risk_decision": logged_decision,
                             "actor_key_id": principal.key_id,
+                            **({"mandate_id": req.mandate_id} if req.mandate_id else {}),
                         },
                     )
                     entry_id = entry.id
@@ -960,6 +1004,145 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
                 "last_entry_id": cp.last_entry_id,
                 "merkle_root": cp.merkle_root,
             }
+
+    @app.get("/v1/entries/{entry_id}/proof")
+    def get_merkle_proof_endpoint(
+        entry_id: str,
+        checkpoint_id: int | None = None,
+        principal: CallerPrincipal = Depends(auth.dependency("ledger:audit")),
+    ) -> dict[str, Any]:
+        try:
+            with session_scope(session_factory, tenant_id=principal.rls_tenant_id) as s:
+                return build_merkle_inclusion_proof(s, entry_id=entry_id, checkpoint_id=checkpoint_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # -----------------------------------------------------------------------
+    # AI-Agent Scoped Spending Mandates (Atomic FOR UPDATE Budget Guardrails)
+    # -----------------------------------------------------------------------
+
+    def _mandate_to_dict(m: SpendingMandate) -> dict[str, Any]:
+        return {
+            "mandate_id": m.id,
+            "agent_id": m.agent_id,
+            "source_account_id": m.source_account_id,
+            "currency": m.currency,
+            "max_per_tx_minor": m.max_per_tx_minor,
+            "max_daily_minor": m.max_daily_minor,
+            "max_total_minor": m.max_total_minor,
+            "spent_total_minor": m.spent_total_minor,
+            "remaining_total_minor": max(0, m.max_total_minor - m.spent_total_minor),
+            "allowed_recipient_owners": list(m.allowed_recipient_owners_json),
+            "status": m.status,
+            "expires_at": m.expires_at.isoformat(),
+            "revoked_at": m.revoked_at.isoformat() if m.revoked_at else None,
+            "created_at": m.created_at.isoformat(),
+        }
+
+    @app.post("/v1/mandates", status_code=201)
+    def create_mandate_endpoint(
+        req: CreateMandateRequest,
+        principal: CallerPrincipal = Depends(auth.dependency("payments:write")),
+    ) -> dict[str, Any]:
+        ns = principal.rls_tenant_id
+        try:
+            with session_scope(session_factory, tenant_id=ns) as s:
+                src = s.get(Account, req.source_account_id)
+                if src is None:
+                    raise HTTPException(status_code=404, detail=f"Account {req.source_account_id} not found.")
+                assert_account_ownership(principal, src.owner_id)
+                m = ledger.create_mandate(
+                    s,
+                    agent_id=req.agent_id,
+                    source_account_id=req.source_account_id,
+                    currency=req.currency,
+                    max_per_tx_minor=req.max_per_tx_minor,
+                    max_daily_minor=req.max_daily_minor,
+                    max_total_minor=req.max_total_minor,
+                    allowed_recipient_owners=req.allowed_recipient_owners,
+                    expires_in_hours=req.expires_in_hours,
+                    tenant_id=ns,
+                )
+                record_audit_log(
+                    s,
+                    tenant_ns=ns,
+                    actor_key_id=principal.key_id,
+                    action="mandate.created",
+                    resource_type="spending_mandate",
+                    resource_id=m.id,
+                    details={
+                        "agent_id": m.agent_id,
+                        "source_account_id": m.source_account_id,
+                        "max_total_minor": m.max_total_minor,
+                    },
+                )
+                return _mandate_to_dict(m)
+        except (AccountStateError, MandateViolationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/v1/mandates")
+    def list_mandates_endpoint(
+        agent_id: str | None = None,
+        status: str | None = None,
+        principal: CallerPrincipal = Depends(auth.dependency("payments:read")),
+    ) -> list[dict[str, Any]]:
+        with session_scope(session_factory, tenant_id=principal.rls_tenant_id) as s:
+            q = select(SpendingMandate).order_by(SpendingMandate.created_at.desc()).limit(100)
+            if agent_id:
+                q = q.where(SpendingMandate.agent_id == agent_id)
+            if status:
+                q = q.where(SpendingMandate.status == status.upper())
+            rows = list(s.execute(q).scalars().all())
+            if principal.owner_id != "*":
+                owned_ids = {
+                    a.id
+                    for a in s.execute(select(Account).where(Account.owner_id == principal.owner_id)).scalars().all()
+                }
+                rows = [m for m in rows if m.source_account_id in owned_ids]
+            return [_mandate_to_dict(m) for m in rows]
+
+    @app.get("/v1/mandates/{mandate_id}")
+    def get_mandate_endpoint(
+        mandate_id: str,
+        principal: CallerPrincipal = Depends(auth.dependency("payments:read")),
+    ) -> dict[str, Any]:
+        with session_scope(session_factory, tenant_id=principal.rls_tenant_id) as s:
+            m = s.get(SpendingMandate, mandate_id)
+            if m is None:
+                raise HTTPException(status_code=404, detail=f"Spending mandate '{mandate_id}' not found.")
+            src = s.get(Account, m.source_account_id)
+            if src is not None:
+                assert_account_ownership(principal, src.owner_id)
+            return _mandate_to_dict(m)
+
+    @app.post("/v1/mandates/{mandate_id}/revoke")
+    def revoke_mandate_endpoint(
+        mandate_id: str,
+        principal: CallerPrincipal = Depends(auth.dependency("payments:write")),
+    ) -> dict[str, Any]:
+        ns = principal.rls_tenant_id
+        try:
+            with session_scope(session_factory, tenant_id=ns) as s:
+                existing = s.get(SpendingMandate, mandate_id)
+                if existing is None:
+                    raise HTTPException(status_code=404, detail=f"Spending mandate '{mandate_id}' not found.")
+                src = s.get(Account, existing.source_account_id)
+                if src is not None:
+                    assert_account_ownership(principal, src.owner_id)
+                m = ledger.revoke_mandate(s, mandate_id)
+                record_audit_log(
+                    s,
+                    tenant_ns=ns,
+                    actor_key_id=principal.key_id,
+                    action="mandate.revoked",
+                    resource_type="spending_mandate",
+                    resource_id=m.id,
+                )
+                return _mandate_to_dict(m)
+        except MandateViolationError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/v1/outbox/relay")
     def relay_outbox_endpoint(
