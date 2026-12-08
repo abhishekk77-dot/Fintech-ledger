@@ -3,7 +3,7 @@
 > **Modern Treasury + Stripe Radar in one self-hostable, multi-tenant B2B SaaS backend.**  
 > ACID double-entry money movement enforced inside PostgreSQL (`FORCE ROW LEVEL SECURITY` + deferred zero-sum triggers) paired with sub-millisecond ONNX Runtime fraud scoring and lazy C++ TreeSHAP explanations.
 
-[![CI](https://github.com/abhishekk77-dot/fintech-ledger-risk-/actions/workflows/ci.yml/badge.svg)](https://github.com/abhishekk77-dot/fintech-ledger-risk-/actions/workflows/ci.yml)
+[![CI](https://github.com/abhishekk77-dot/Fintech-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/abhishekk77-dot/Fintech-ledger/actions/workflows/ci.yml)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%2F18_FORCE_RLS-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -128,8 +128,8 @@ Measured directly against real PostgreSQL (`uv run fintech-engine benchmark` and
 
 ### Option 1 — Full Stack with Docker Compose
 ```bash
-git clone https://github.com/abhishekk77-dot/fintech-ledger-risk-.git
-cd fintech-ledger-risk-
+git clone https://github.com/abhishekk77-dot/Fintech-ledger.git
+cd Fintech-ledger
 docker compose up --build
 ```
 - **API & Swagger Docs**: `http://localhost:8000/docs`
