@@ -1,0 +1,50 @@
+# Configuration for FinTech Double-Entry Ledger + Millisecond Fraud Scoring Engine
+
+database:
+  url: "postgresql+psycopg://fintech:fintech@localhost:5432/fintech_ledger"
+  pool_size: 20
+  max_overflow: 30
+  echo: false
+
+ledger:
+  default_currency: "USD"
+  platform_fee_bps: 50  # 0.50% platform fee routed to sharded fee accounts
+  fee_shard_count: 16   # Hot-account sharding eliminates single-row fee serialization
+  idempotency_lock_ttl_seconds: 30
+  default_hold_ttl_hours: 168  # Auto-expire unclaimed authorization holds after 7 days
+  daily_outbound_limit_minor: 10000000  # $100,000.00 default per-account 24h outbound limit
+
+rules:
+  version: "rules_v1"
+  blocklisted_owners: ["sanctioned_entity", "ofac_blocked"]
+  allowlisted_owners: ["vip_treasury"]
+  hard_velocity_1m_limit: 10
+  mule_ring_unique_senders_1h_limit: 5
+
+auth:
+  require_auth: false  # Set true in production to enforce X-API-Key RBAC scopes
+  webhook_secret: "fintech_outbox_hmac_secret_dev"
+
+velocity:
+  redis_url: null  # Optional: "redis://localhost:6379/0"; falls back cleanly to in-memory idempotent ZSET store
+  short_window_seconds: 60
+  long_window_seconds: 3600
+
+fraud:
+  model_dir: "data/models"
+  ledger_model_name: "ledger_v1"
+  card_model_name: "card_v1"
+  # Cost-sensitive risk routing thresholds (updated automatically during training if calibrated)
+  t_low: 0.25   # P(fraud) < t_low -> APPROVE (no TreeSHAP on happy path!)
+  t_high: 0.70  # P(fraud) >= t_high -> DECLINE; [t_low, t_high) -> HOLD for review
+  scoring_timeout_ms: 25.0
+  fail_safe_hold_threshold_minor: 50000  # >= $500 -> fail-safe HOLD on scorer timeout; < $500 -> APPROVE + shadow flag
+  false_positive_friction_minor: 1500    # $15.00 assumed customer friction cost per false decline
+  random_state: 42
+  lgbm_params:
+    n_estimators: 200
+    learning_rate: 0.05
+    num_leaves: 31
+    subsample: 0.85
+    colsample_bytree: 0.85
+    reg_lambda: 1.0

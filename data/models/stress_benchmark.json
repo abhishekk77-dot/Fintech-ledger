@@ -1,0 +1,31 @@
+{
+  "db_dialect": "postgresql",
+  "concurrency_100_tx_elapsed_s": 0.746,
+  "double_spend_succeeded": 5,
+  "double_spend_rejected": 45,
+  "circular_transfers_succeeded": 50,
+  "deadlocks": 0,
+  "reconciliation": {
+    "passed": true,
+    "trial_balance_by_currency": {
+      "USD": 0
+    },
+    "mismatched_accounts": [],
+    "mismatched_holds": [],
+    "corrupted_entry_hashes": [],
+    "failed_merkle_checkpoints": [],
+    "total_accounts": 25,
+    "total_ledger_lines": 166,
+    "total_open_holds": 0
+  },
+  "scoring_happy_path_ms": {
+    "p50": 0.0269,
+    "p95": 0.0403,
+    "p99": 0.0834
+  },
+  "scoring_flagged_with_treeshap_ms": {
+    "p50": 1.6275,
+    "p95": 1.6812,
+    "p99": 2.2678
+  }
+}
