@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --python 3.12 --extra dev
+
+      - name: Provision non-superuser Postgres role (enforces FORCE RLS)
+        run: |
+          uv run python -c "
+          import psycopg
+          with psycopg.connect('postgresql://postgres:postgres@localhost:5432/postgres', autocommit=True) as conn:
+              conn.execute(\"CREATE ROLE fintech LOGIN PASSWORD 'fintech' NOSUPERUSER NOBYPASSRLS;\")
+              conn.execute('CREATE DATABASE fintech_test OWNER fintech;')
+          "
+
+      - name: Apply Alembic migrations (triggers + FORCE RLS)
+        env:
+          FINTECH_DATABASE_URL: postgresql+psycopg://fintech:fintech@localhost:5432/fintech_test
+        run: uv run alembic upgrade head
+
+      - name: Lint with Ruff
+        run: uv run ruff check src tests app migrations examples
+
+      - name: Run full real-PostgreSQL test suite
+        env:
+          FINTECH_TEST_DATABASE_URL: postgresql+psycopg://fintech:fintech@localhost:5432/fintech_test
+        run: uv run pytest -v
