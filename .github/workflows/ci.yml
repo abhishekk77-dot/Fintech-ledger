@@ -58,5 +58,6 @@ jobs:
 
       - name: Run full real-PostgreSQL test suite
         env:
+          FINTECH_DATABASE_URL: postgresql+psycopg://fintech:fintech@localhost:5432/fintech_test
           FINTECH_TEST_DATABASE_URL: postgresql+psycopg://fintech:fintech@localhost:5432/fintech_test
         run: uv run --frozen pytest -v

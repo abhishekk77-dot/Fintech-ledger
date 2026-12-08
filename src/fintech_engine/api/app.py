@@ -1048,4 +1048,8 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
     return app
 
 
-app = create_app()
+def __getattr__(name: str) -> Any:
+    """Lazily instantiate default ASGI `app` for `uvicorn fintech_engine.api.app:app` without import-time DB I/O."""
+    if name == "app":
+        return create_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
